@@ -307,9 +307,17 @@ pub fn main() -> Result<(), String> {
                 if opts.toolchain {
                     verify_toolchain(&deps, &cli_args)?;
                 }
+                let required_target = resolve_verify_target_requirement(
+                    opts.target.as_deref(),
+                    opts.world.as_deref(),
+                )?;
                 let graph = resolve_for_cli(&deps, &cli_args, false)?;
                 print_warnings(&graph);
-                let issues = verify_project_view(&graph, &graph_options(&deps, &cli_args, false)?)?;
+                let options = graph_options(&deps, &cli_args, false)?;
+                let mut issues = verify_project_view(&graph, &options)?;
+                if let Some(required) = required_target.as_deref() {
+                    issues += verify_module_targets(&graph, required)?;
+                }
                 if issues > 0 {
                     return Err(format!("{issues} module verification issue(s) found"));
                 }
@@ -683,12 +691,18 @@ enum SubCommand {
 struct StatusCaps {}
 
 #[derive(FromArgs, PartialEq, Debug, Clone)]
-/// verify store contents, project links, native receipts, and optionally the JS runtime toolchain
+/// verify store contents, project links, native receipts, and optionally the JS runtime toolchain or module targets
 #[argh(subcommand, name = "verify")]
 struct VerifyCaps {
     /// require :calcit-version, caps, the exact @calcit/procs manifest version, and its installed version to agree
     #[argh(switch)]
     toolchain: bool,
+    /// require resolved modules declaring :targets in calcit.cirru to support this target (browser, node, native, wasm)
+    #[argh(option)]
+    target: Option<String>,
+    /// require resolved modules declaring :targets in calcit.cirru to support this WASI world (command, http, realtime)
+    #[argh(option)]
+    world: Option<String>,
 }
 
 #[derive(FromArgs, PartialEq, Debug, Clone)]
