@@ -1134,17 +1134,27 @@ pub fn resolve_verify_target_requirement(
     }
 }
 
-pub fn module_targets_support(declared: &[String], required: &str) -> bool {
-    if declared.is_empty() {
+const VALID_MODULE_TARGETS: &[&str] = &[
+    "browser",
+    "node",
+    "native",
+    "wasm",
+    "wasi/command",
+    "wasi/http",
+    "wasi/realtime",
+];
+
+pub fn module_targets_support(declared: Option<&[String]>, required: &str) -> bool {
+    let Some(declared) = declared else {
         return true;
-    }
+    };
     declared.iter().any(|item| item == required)
         || (required.starts_with("wasi/") && declared.iter().any(|item| item == "wasm"))
 }
 
-fn parse_module_declared_targets(snapshot_path: &Path) -> Result<Vec<String>, String> {
+fn parse_module_declared_targets(snapshot_path: &Path) -> Result<Option<Vec<String>>, String> {
     if !snapshot_path.exists() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let content = fs::read_to_string(snapshot_path)
         .map_err(|e| format!("failed to read {}: {e}", snapshot_path.display()))?;
@@ -1153,20 +1163,42 @@ fn parse_module_declared_targets(snapshot_path: &Path) -> Result<Vec<String>, St
     let map = parsed
         .view_map()
         .map_err(|e| format!("invalid snapshot root in {}: {e}", snapshot_path.display()))?;
-    let raw = map.get_or_nil("targets");
-    if matches!(raw, Edn::Nil) {
-        return Ok(Vec::new());
+    if !map.contains_key("targets") {
+        return Ok(None);
     }
+    let raw = map.get_or_nil("targets");
     let list = raw.view_list().map_err(|e| {
         format!(
             "invalid `:targets` in {}: expected list of target tags ({e})",
             snapshot_path.display()
         )
     })?;
+    if list.is_empty() {
+        return Err(format!(
+            "invalid `:targets` in {}: list cannot be empty; omit `:targets` for unrestricted modules",
+            snapshot_path.display()
+        ));
+    }
     let mut targets = Vec::with_capacity(list.len());
     for item in list.iter() {
         match item {
-            Edn::Tag(tag) => targets.push(tag.ref_str().to_owned()),
+            Edn::Tag(tag) => {
+                let name = tag.ref_str();
+                if !VALID_MODULE_TARGETS.contains(&name) {
+                    return Err(format!(
+                        "invalid `:targets` entry in {}: unsupported target `:{name}`; expected one of {}",
+                        snapshot_path.display(),
+                        VALID_MODULE_TARGETS.join(", ")
+                    ));
+                }
+                if targets.iter().any(|existing: &String| existing == name) {
+                    return Err(format!(
+                        "invalid `:targets` entry in {}: duplicate target `:{name}`",
+                        snapshot_path.display()
+                    ));
+                }
+                targets.push(name.to_owned());
+            }
             other => {
                 return Err(format!(
                     "invalid `:targets` entry in {}: expected tag, got {other}",
@@ -1175,7 +1207,7 @@ fn parse_module_declared_targets(snapshot_path: &Path) -> Result<Vec<String>, St
             }
         }
     }
-    Ok(targets)
+    Ok(Some(targets))
 }
 
 /// Verify that every resolved module declaring `:targets` in its `calcit.cirru`
@@ -1185,8 +1217,9 @@ pub fn verify_module_targets(graph: &ResolvedGraph, required: &str) -> Result<us
     for module in graph.modules.values() {
         let snapshot_path = module.source.join("calcit.cirru");
         let declared = parse_module_declared_targets(&snapshot_path)?;
-        if !module_targets_support(&declared, required) {
+        if !module_targets_support(declared.as_deref(), required) {
             let rendered = declared
+                .unwrap_or_default()
                 .iter()
                 .map(|target| format!(":{target}"))
                 .collect::<Vec<_>>()
@@ -2383,6 +2416,26 @@ mod tests {
         assert_eq!(verify_module_targets(&graph, "wasi/realtime").unwrap(), 1);
         // `mod-wasm` does not declare `:browser`, so it fails for `browser`.
         assert_eq!(verify_module_targets(&graph, "browser").unwrap(), 1);
+
+        // Explicit empty `:targets` list must be rejected instead of treated as unrestricted.
+        let mod_empty = root.join("mod-empty");
+        fs::create_dir_all(&mod_empty).unwrap();
+        fs::write(
+            mod_empty.join("calcit.cirru"),
+            "{} (:package |mod-empty) (:targets $ [])\n",
+        )
+        .unwrap();
+        let empty_graph = ResolvedGraph {
+            root: BTreeMap::new(),
+            modules: BTreeMap::from([(
+                "org/mod-empty".to_owned(),
+                make_mod("org/mod-empty", mod_empty),
+            )]),
+            requests: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        let err = verify_module_targets(&empty_graph, "wasm").unwrap_err();
+        assert!(err.contains("cannot be empty"), "unexpected error: {err}");
 
         fs::remove_dir_all(root).unwrap();
     }
