@@ -841,3 +841,39 @@ fn workspace_tree_rejects_malformed_project_versions_and_dependencies() {
     }
     assert!(!modules_dir.exists());
 }
+
+#[test]
+fn verify_rejects_invalid_or_conflicting_target_and_world_flags() {
+    let dir = TestDir::new("verify-target-flags");
+    let deps = dir.path().join("deps.cirru");
+    fs::write(
+        &deps,
+        "{} (:version |0.1.0) (:calcit-version |0.60.1) (:dependencies $ {})\n",
+    )
+    .expect("write deps");
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_caps"))
+            .current_dir(dir.path())
+            .env("CALCIT_MODULES_DIR", dir.path().join("modules"))
+            .args(["--calcit-version", "0.60.1"])
+            .args(args)
+            .output()
+            .expect("run caps verify")
+    };
+
+    assert!(run(&["verify", "--target", "wasm"]).status.success());
+    assert!(run(&["verify", "--world", "realtime"]).status.success());
+
+    let conflict = run(&["verify", "--target", "wasm", "--world", "http"]);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("not both"));
+
+    let bad_target = run(&["verify", "--target", "unknown"]);
+    assert!(!bad_target.status.success());
+    assert!(String::from_utf8_lossy(&bad_target.stderr).contains("unsupported `--target`"));
+
+    let bad_world = run(&["verify", "--world", "unknown"]);
+    assert!(!bad_world.status.success());
+    assert!(String::from_utf8_lossy(&bad_world.stderr).contains("unsupported `--world`"));
+}

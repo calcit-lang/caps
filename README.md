@@ -28,6 +28,8 @@ caps tree --workspace workspace.cirru --remote-evidence remote-evidence.cirru
 caps why calcit-lang/calcit.std
 caps status
 caps verify --toolchain
+caps verify --target wasm
+caps verify --world realtime
 caps upgrade --all
 ```
 

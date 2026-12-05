@@ -1110,6 +1110,101 @@ pub fn check_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Resu
     Ok(issues)
 }
 
+pub fn resolve_verify_target_requirement(
+    target: Option<&str>,
+    world: Option<&str>,
+) -> Result<Option<String>, String> {
+    match (target, world) {
+        (Some(_), Some(_)) => {
+            Err("caps verify: pass either `--target` or `--world`, not both".to_owned())
+        }
+        (Some(raw), None) => match raw {
+            "browser" | "node" | "native" | "wasm" => Ok(Some(raw.to_owned())),
+            other => Err(format!(
+                "caps verify: unsupported `--target` `{other}`; expected browser, node, native, or wasm"
+            )),
+        },
+        (None, Some(raw)) => match raw {
+            "command" | "http" | "realtime" => Ok(Some(format!("wasi/{raw}"))),
+            other => Err(format!(
+                "caps verify: unsupported `--world` `{other}`; expected command, http, or realtime"
+            )),
+        },
+        (None, None) => Ok(None),
+    }
+}
+
+pub fn module_targets_support(declared: &[String], required: &str) -> bool {
+    if declared.is_empty() {
+        return true;
+    }
+    declared.iter().any(|item| item == required)
+        || (required.starts_with("wasi/") && declared.iter().any(|item| item == "wasm"))
+}
+
+fn parse_module_declared_targets(snapshot_path: &Path) -> Result<Vec<String>, String> {
+    if !snapshot_path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(snapshot_path)
+        .map_err(|e| format!("failed to read {}: {e}", snapshot_path.display()))?;
+    let parsed = cirru_edn::parse(&content)
+        .map_err(|e| format!("failed to parse {}: {e}", snapshot_path.display()))?;
+    let map = parsed
+        .view_map()
+        .map_err(|e| format!("invalid snapshot root in {}: {e}", snapshot_path.display()))?;
+    let raw = map.get_or_nil("targets");
+    if matches!(raw, Edn::Nil) {
+        return Ok(Vec::new());
+    }
+    let list = raw.view_list().map_err(|e| {
+        format!(
+            "invalid `:targets` in {}: expected list of target tags ({e})",
+            snapshot_path.display()
+        )
+    })?;
+    let mut targets = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        match item {
+            Edn::Tag(tag) => targets.push(tag.ref_str().to_owned()),
+            other => {
+                return Err(format!(
+                    "invalid `:targets` entry in {}: expected tag, got {other}",
+                    snapshot_path.display()
+                ));
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// Verify that every resolved module declaring `:targets` in its `calcit.cirru`
+/// supports the requested execution target or WASI world.
+pub fn verify_module_targets(graph: &ResolvedGraph, required: &str) -> Result<usize, String> {
+    let mut issues = 0;
+    for module in graph.modules.values() {
+        let snapshot_path = module.source.join("calcit.cirru");
+        let declared = parse_module_declared_targets(&snapshot_path)?;
+        if !module_targets_support(&declared, required) {
+            let rendered = declared
+                .iter()
+                .map(|target| format!(":{target}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "{}",
+                format!(
+                    "! {} declares `:targets` [{}], which does not support `:{required}`",
+                    module.repository, rendered
+                )
+                .red()
+            );
+            issues += 1;
+        }
+    }
+    Ok(issues)
+}
+
 pub fn verify_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Result<usize, String> {
     let modules_path = options.project_root.join(".calcit/modules");
     let mut issues = 0;
@@ -2207,6 +2302,88 @@ mod tests {
         assert!(content.contains("Do not edit a cached module in place."));
         assert!(content.contains("publish a new SemVer tag"));
         assert!(!content.contains("stale"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn verify_module_targets_checks_declared_targets_and_worlds() {
+        use super::{resolve_verify_target_requirement, verify_module_targets};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        assert_eq!(
+            resolve_verify_target_requirement(Some("wasm"), None)
+                .unwrap()
+                .as_deref(),
+            Some("wasm")
+        );
+        assert_eq!(
+            resolve_verify_target_requirement(None, Some("realtime"))
+                .unwrap()
+                .as_deref(),
+            Some("wasi/realtime")
+        );
+        assert!(resolve_verify_target_requirement(Some("wasm"), Some("http")).is_err());
+        assert!(resolve_verify_target_requirement(Some("invalid"), None).is_err());
+        assert!(resolve_verify_target_requirement(None, Some("invalid")).is_err());
+
+        let root = std::env::temp_dir().join(format!("calcit-caps-targets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mod_js = root.join("mod-js");
+        let mod_wasm = root.join("mod-wasm");
+        let mod_legacy = root.join("mod-legacy");
+        fs::create_dir_all(&mod_js).unwrap();
+        fs::create_dir_all(&mod_wasm).unwrap();
+        fs::create_dir_all(&mod_legacy).unwrap();
+
+        fs::write(
+            mod_js.join("calcit.cirru"),
+            "{} (:package |mod-js) (:targets $ [] :browser :node)\n",
+        )
+        .unwrap();
+        fs::write(
+            mod_wasm.join("calcit.cirru"),
+            "{} (:package |mod-wasm) (:targets $ [] :wasm :native)\n",
+        )
+        .unwrap();
+        fs::write(
+            mod_legacy.join("calcit.cirru"),
+            "{} (:package |mod-legacy)\n",
+        )
+        .unwrap();
+
+        let make_mod = |repo: &str, dir: PathBuf| ResolvedModule {
+            repository: repo.to_owned(),
+            reference: "0.1.0".to_owned(),
+            commit: "0000000".to_owned(),
+            kind: RefKind::Tag,
+            source: dir.clone(),
+            link_target: dir,
+            dependencies: BTreeMap::new(),
+        };
+        let graph = ResolvedGraph {
+            root: BTreeMap::new(),
+            modules: BTreeMap::from([
+                ("org/mod-js".to_owned(), make_mod("org/mod-js", mod_js)),
+                (
+                    "org/mod-wasm".to_owned(),
+                    make_mod("org/mod-wasm", mod_wasm),
+                ),
+                (
+                    "org/mod-legacy".to_owned(),
+                    make_mod("org/mod-legacy", mod_legacy),
+                ),
+            ]),
+            requests: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+
+        // `mod-js` is incompatible with `wasm` and `wasi/realtime`, while `mod-wasm` and legacy pass.
+        assert_eq!(verify_module_targets(&graph, "wasm").unwrap(), 1);
+        assert_eq!(verify_module_targets(&graph, "wasi/realtime").unwrap(), 1);
+        // `mod-wasm` does not declare `:browser`, so it fails for `browser`.
+        assert_eq!(verify_module_targets(&graph, "browser").unwrap(), 1);
+
         fs::remove_dir_all(root).unwrap();
     }
 }
