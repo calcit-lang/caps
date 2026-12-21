@@ -760,7 +760,7 @@ struct TopLevelCaps {
     #[argh(switch)]
     strict: bool,
 
-    /// temporarily override a dependency with a local candidate directory (<owner/repo>=<path>)
+    /// temporarily override a dependency with a local candidate directory (`owner/repo=path`)
     #[argh(option, long = "override")]
     overrides: Vec<String>,
 
