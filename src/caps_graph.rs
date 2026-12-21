@@ -28,6 +28,40 @@ pub enum RefKind {
     Tag,
     Branch,
     Commit,
+    LocalCandidate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCandidateInfo {
+    pub path: PathBuf,
+    pub declared_reference: String,
+    pub commit: Option<String>,
+    pub dirty: Option<bool>,
+    pub dirty_entries: Vec<String>,
+}
+
+impl LocalCandidateInfo {
+    pub fn commit_label(&self) -> &str {
+        self.commit.as_deref().unwrap_or("none")
+    }
+
+    pub fn status_label(&self) -> String {
+        match self.dirty {
+            Some(false) => "clean".to_string(),
+            Some(true) => format!("dirty ({} change(s))", self.dirty_entries.len()),
+            None => "not a git repo".to_string(),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "replaces {}, path {}, commit {}, {}",
+            self.declared_reference,
+            self.path.display(),
+            self.commit_label(),
+            self.status_label()
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +90,7 @@ pub struct ResolvedModule {
     pub source: PathBuf,
     pub link_target: PathBuf,
     pub dependencies: BTreeMap<String, String>,
+    pub local_candidate: Option<LocalCandidateInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +109,7 @@ pub struct GraphOptions {
     pub ci: bool,
     pub strict: bool,
     pub build_native: bool,
+    pub local_overrides: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,6 +423,14 @@ pub fn resolve_graph(
     let pass = stable_result
         .ok_or_else(|| "dependency resolution did not converge after 256 passes".to_string())?;
     let mut modules = pass.modules;
+    for (repository, path) in &options.local_overrides {
+        if !modules.contains_key(repository) {
+            return Err(format!(
+                "local candidate override for {repository} ({}) did not match any module in the resolved dependency graph",
+                path.display()
+            ));
+        }
+    }
     validate_module_folders(modules.keys())?;
 
     if options.build_native {
@@ -461,7 +505,12 @@ fn resolve_pass(
                 let selected = selected.clone();
                 let options = options.clone();
                 thread::spawn(move || {
-                    let result = materialize_module(&repository, &selected, &options);
+                    let result =
+                        if let Some(candidate_path) = options.local_overrides.get(&repository) {
+                            materialize_local_candidate(&repository, &selected, candidate_path)
+                        } else {
+                            materialize_module(&repository, &selected, &options)
+                        };
                     (repository, selected, result)
                 })
             })
@@ -567,6 +616,50 @@ fn parse_tag_version(reference: &str) -> Option<Version> {
     Version::parse(reference.strip_prefix('v').unwrap_or(reference)).ok()
 }
 
+fn materialize_local_candidate(
+    repository: &str,
+    declared_reference: &str,
+    candidate_path: &Path,
+) -> Result<ResolvedModule, String> {
+    eprintln!(
+        "using local candidate {repository} -> {} (replaces {declared_reference})",
+        candidate_path.display()
+    );
+    let (commit, dirty, dirty_entries) = inspect_local_candidate_git(candidate_path);
+    let dependencies = read_module_dependencies(candidate_path)?;
+    let commit_value = commit.clone().unwrap_or_else(|| "none".to_string());
+    Ok(ResolvedModule {
+        repository: repository.to_string(),
+        reference: "local".to_string(),
+        commit: commit_value,
+        kind: RefKind::LocalCandidate,
+        source: candidate_path.to_path_buf(),
+        link_target: candidate_path.to_path_buf(),
+        dependencies,
+        local_candidate: Some(LocalCandidateInfo {
+            path: candidate_path.to_path_buf(),
+            declared_reference: declared_reference.to_string(),
+            commit,
+            dirty,
+            dirty_entries,
+        }),
+    })
+}
+
+fn inspect_local_candidate_git(path: &Path) -> (Option<String>, Option<bool>, Vec<String>) {
+    let repo = GitRepo {
+        dir: path.to_path_buf(),
+    };
+    let commit = repo.head_commit().ok();
+    match repo.status_porcelain() {
+        Ok(entries) => {
+            let dirty = !entries.is_empty();
+            (commit, Some(dirty), entries)
+        }
+        Err(_) => (commit, None, vec![]),
+    }
+}
+
 fn materialize_module(
     repository: &str,
     reference: &str,
@@ -613,6 +706,7 @@ fn materialize_module(
                 link_target: source.clone(),
                 source,
                 dependencies,
+                local_candidate: None,
             });
         }
     }
@@ -674,6 +768,7 @@ fn materialize_module(
         link_target: source.clone(),
         source,
         dependencies,
+        local_candidate: None,
     })
 }
 
@@ -902,6 +997,14 @@ fn collect_warnings(
                 "warning: {repository}@{} is a pinned commit without SemVer release metadata",
                 module.reference
             )),
+            RefKind::LocalCandidate => {
+                if let Some(candidate) = &module.local_candidate {
+                    warnings.push(format!(
+                        "warning: local candidate override for {repository} ({}); not an immutable store revision",
+                        candidate.summary()
+                    ));
+                }
+            }
             RefKind::Tag => {}
         }
         if let Some(module_requests) = requests.get(repository) {
@@ -910,7 +1013,12 @@ fn collect_warnings(
                 .map(|request| &request.reference)
                 .collect::<BTreeSet<_>>();
             if distinct.len() > 1 {
-                let reason = if root.get(repository) == Some(&module.reference)
+                let selected_ref = module
+                    .local_candidate
+                    .as_ref()
+                    .map(|candidate| candidate.declared_reference.as_str())
+                    .unwrap_or(module.reference.as_str());
+                let reason = if root.get(repository).map(String::as_str) == Some(selected_ref)
                     && distinct
                         .iter()
                         .any(|value| parse_tag_version(value).is_none())
@@ -936,8 +1044,7 @@ fn collect_warnings(
                     .collect::<Vec<_>>()
                     .join(", ");
                 warnings.push(format!(
-                    "warning: selected {repository}@{} ({reason}); requested {sources}",
-                    module.reference
+                    "warning: selected {repository}@{selected_ref} ({reason}); requested {sources}"
                 ));
             }
         }
@@ -946,7 +1053,18 @@ fn collect_warnings(
 }
 
 pub fn install_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Result<(), String> {
-    install_project_view_with(graph, options, register_project_view)
+    let uses_store = graph.modules.is_empty()
+        || graph
+            .modules
+            .values()
+            .any(|module| module.local_candidate.is_none());
+    install_project_view_with(graph, options, |opts| {
+        if uses_store {
+            register_project_view(opts)
+        } else {
+            Ok(())
+        }
+    })
 }
 
 fn install_project_view_with<F>(
@@ -1052,6 +1170,20 @@ where
     Ok(())
 }
 
+fn caps_state_has_local_candidates(project_root: &Path) -> bool {
+    let state_path = project_root.join(".calcit/caps-state.cirru");
+    let Ok(content) = fs::read_to_string(&state_path) else {
+        return false;
+    };
+    let Ok(parsed) = cirru_edn::parse(&content) else {
+        return false;
+    };
+    let Ok(map) = parsed.view_map() else {
+        return false;
+    };
+    map.contains_key("local-candidates")
+}
+
 pub fn check_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Result<usize, String> {
     let modules_path = options.project_root.join(".calcit/modules");
     let mut issues = 0;
@@ -1065,7 +1197,8 @@ pub fn check_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Resu
         }
         let actual = fs::canonicalize(&link)
             .map_err(|e| format!("failed to resolve {}: {e}", link.display()))?;
-        let expected_target = expected_link_target(module, &options.calcit_version)?;
+        let expected_target =
+            expected_link_target(module, &options.calcit_version, &options.project_root)?;
         if !expected_target.exists() {
             println!(
         "{}",
@@ -1100,12 +1233,30 @@ pub fn check_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Resu
                 .yellow()
             );
             issues += 1;
+        } else if let Some(candidate) = &module.local_candidate {
+            println!(
+                "{}",
+                format!(
+                    "√ {} at local candidate ({})",
+                    module.repository,
+                    candidate.summary()
+                )
+                .yellow()
+            );
         } else {
             println!(
                 "{}",
                 format!("√ {} at {}", module.repository, module.reference).dimmed()
             );
         }
+    }
+    if issues > 0
+        && options.local_overrides.is_empty()
+        && caps_state_has_local_candidates(&options.project_root)
+    {
+        eprintln!(
+            "note: .calcit/caps-state.cirru records active local candidate override(s); pass the same --override flag(s) to inspect the candidate view or run `caps reset` to restore the published view"
+        );
     }
     Ok(issues)
 }
@@ -1241,40 +1392,55 @@ pub fn verify_module_targets(graph: &ResolvedGraph, required: &str) -> Result<us
 pub fn verify_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Result<usize, String> {
     let modules_path = options.project_root.join(".calcit/modules");
     let mut issues = 0;
+    let mut local_candidate_count = 0;
     for module in graph.modules.values() {
-        let repo = GitRepo {
-            dir: module.source.clone(),
-        };
-        let commit = repo
-            .head_commit()
-            .map_err(|e| format!("failed to inspect {}: {e}", module.source.display()))?;
-        if commit != module.commit {
+        if let Some(candidate) = &module.local_candidate {
+            local_candidate_count += 1;
             println!(
                 "{}",
                 format!(
-                    "! {} store commit is {commit}, expected {}",
-                    module.repository, module.commit
-                )
-                .red()
-            );
-            issues += 1;
-        }
-        let changes = repo
-            .status_porcelain()
-            .map_err(|e| format!("failed to inspect {}: {e}", module.source.display()))?;
-        if !changes.is_empty() {
-            println!(
-                "{}",
-                format!(
-                    "! {} immutable source has local changes: {}",
+                    "candidate: {} ({}; local candidate, not an immutable store revision)",
                     module.repository,
-                    changes.join(", ")
+                    candidate.summary()
                 )
-                .red()
+                .yellow()
             );
-            issues += 1;
+        } else {
+            let repo = GitRepo {
+                dir: module.source.clone(),
+            };
+            let commit = repo
+                .head_commit()
+                .map_err(|e| format!("failed to inspect {}: {e}", module.source.display()))?;
+            if commit != module.commit {
+                println!(
+                    "{}",
+                    format!(
+                        "! {} store commit is {commit}, expected {}",
+                        module.repository, module.commit
+                    )
+                    .red()
+                );
+                issues += 1;
+            }
+            let changes = repo
+                .status_porcelain()
+                .map_err(|e| format!("failed to inspect {}: {e}", module.source.display()))?;
+            if !changes.is_empty() {
+                println!(
+                    "{}",
+                    format!(
+                        "! {} immutable source has local changes: {}",
+                        module.repository,
+                        changes.join(", ")
+                    )
+                    .red()
+                );
+                issues += 1;
+            }
         }
-        let expected_target = expected_link_target(module, &options.calcit_version)?;
+        let expected_target =
+            expected_link_target(module, &options.calcit_version, &options.project_root)?;
         let link = modules_path.join(module_folder(&module.repository)?);
         if fs::symlink_metadata(&link).is_err() {
             println!("{}", format!("- {} is not linked", module.repository).red());
@@ -1311,7 +1477,17 @@ pub fn verify_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Res
             issues += 1;
         }
         if expected_target != module.source {
-            match verify_native_receipt(module, &expected_target, &options.calcit_version) {
+            let native_libraries = if module.local_candidate.is_some() {
+                collect_native_artifacts(&expected_target).map(|artifacts| {
+                    artifacts
+                        .keys()
+                        .map(|relative_path| expected_target.join(relative_path))
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                verify_native_receipt(module, &expected_target, &options.calcit_version)
+            };
+            match native_libraries {
                 Err(error) => {
                     println!(
                         "{}",
@@ -1370,8 +1546,24 @@ pub fn verify_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Res
             }
         }
     }
+    if issues > 0
+        && options.local_overrides.is_empty()
+        && caps_state_has_local_candidates(&options.project_root)
+    {
+        eprintln!(
+            "note: .calcit/caps-state.cirru records active local candidate override(s); pass the same --override flag(s) to verify the candidate view or run `caps reset` to restore the published view"
+        );
+    }
     if issues == 0 {
-        println!("verified {} module(s)", graph.modules.len());
+        if local_candidate_count > 0 {
+            println!(
+                "verified {} module(s) (including {} local candidate override(s); not a release-grade immutable store verification)",
+                graph.modules.len(),
+                local_candidate_count
+            );
+        } else {
+            println!("verified {} module(s)", graph.modules.len());
+        }
     }
     Ok(issues)
 }
@@ -1488,6 +1680,7 @@ fn write_state(
 ) -> Result<(), String> {
     let mut root = EdnMapView::default();
     let mut modules = EdnMapView::default();
+    let mut local_candidates = EdnMapView::default();
     for (repository, module) in &graph.modules {
         let mut info = EdnMapView::default();
         info.insert(Edn::tag("ref"), Edn::str(module.reference.as_str()));
@@ -1496,12 +1689,29 @@ fn write_state(
             Edn::tag("path"),
             Edn::str(module.link_target.to_string_lossy().as_ref()),
         );
+        if let Some(candidate) = &module.local_candidate {
+            info.insert(Edn::tag("source-kind"), Edn::tag("local-candidate"));
+            info.insert(
+                Edn::tag("declared-ref"),
+                Edn::str(candidate.declared_reference.as_str()),
+            );
+            if let Some(dirty) = candidate.dirty {
+                info.insert(Edn::tag("dirty"), Edn::Bool(dirty));
+            }
+            local_candidates.insert(
+                Edn::str(repository.as_str()),
+                Edn::str(candidate.path.to_string_lossy().as_ref()),
+            );
+        }
         if let Some(mode) = view_modes.get(repository) {
             info.insert(Edn::tag("view-mode"), Edn::str(mode.as_str()));
         }
         modules.insert(Edn::str(repository.as_str()), Edn::Map(info));
     }
     root.insert(Edn::tag("modules"), Edn::Map(modules));
+    if !local_candidates.is_empty() {
+        root.insert(Edn::tag("local-candidates"), Edn::Map(local_candidates));
+    }
     root.insert(
         Edn::tag("warnings"),
         Edn::List(
@@ -1527,13 +1737,14 @@ fn prepare_native_realization(
     if !module.source.join("build.sh").exists() {
         return Ok(module.source.clone());
     }
-    let realization = expected_link_target(module, &options.calcit_version)?;
+    let realization = expected_link_target(module, &options.calcit_version, &options.project_root)?;
     let build_key = realization
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("unknown");
+    let is_local = module.local_candidate.is_some();
     let receipt = realization.join(".calcit-native.cirru");
-    if receipt.exists() {
+    if !is_local && receipt.exists() {
         verify_native_receipt(module, &realization, &options.calcit_version)?;
         return Ok(realization);
     }
@@ -1572,6 +1783,15 @@ fn prepare_native_realization(
             module.repository
         ));
     }
+    if is_local {
+        if realization.exists() {
+            fs::remove_dir_all(&realization)
+                .map_err(|e| format!("failed to clean {}: {e}", realization.display()))?;
+        }
+        fs::rename(&temp, &realization)
+            .map_err(|e| format!("failed to store local native realization: {e}"))?;
+        return Ok(realization);
+    }
     write_native_receipt(module, &temp, build_key, &options.calcit_version)?;
     if realization.exists() {
         fs::remove_dir_all(&temp)
@@ -1591,7 +1811,11 @@ fn prepare_native_realization(
     Ok(realization)
 }
 
-fn expected_link_target(module: &ResolvedModule, calcit_version: &str) -> Result<PathBuf, String> {
+fn expected_link_target(
+    module: &ResolvedModule,
+    calcit_version: &str,
+    project_root: &Path,
+) -> Result<PathBuf, String> {
     if !module.source.join("build.sh").exists() {
         return Ok(module.source.clone());
     }
@@ -1604,6 +1828,12 @@ fn expected_link_target(module: &ResolvedModule, calcit_version: &str) -> Result
         module.commit
     );
     let build_key = hex::encode(Md5::digest(build_input.as_bytes()));
+    if module.local_candidate.is_some() {
+        let folder = module_folder(&module.repository)?;
+        return Ok(project_root
+            .join(".calcit/local-realizations")
+            .join(format!("{folder}-{build_key}")));
+    }
     let commit_root = module
         .source
         .parent()
@@ -1941,12 +2171,21 @@ fn print_tree_module(
         return;
     };
     let repeated = !seen.insert(repository.to_string());
-    println!(
-        "{prefix}{branch} {}@{}{}",
-        repository,
-        module.reference,
-        if repeated { " (*)" } else { "" }
-    );
+    if let Some(candidate) = &module.local_candidate {
+        println!(
+            "{prefix}{branch} {}@local [{}]{}",
+            repository,
+            candidate.summary(),
+            if repeated { " (*)" } else { "" }
+        );
+    } else {
+        println!(
+            "{prefix}{branch} {}@{}{}",
+            repository,
+            module.reference,
+            if repeated { " (*)" } else { "" }
+        );
+    }
     if repeated {
         return;
     }
@@ -1963,15 +2202,22 @@ fn print_tree_module(
 }
 
 pub fn print_why(graph: &ResolvedGraph, target: &str) -> Result<(), String> {
-    if !graph.modules.contains_key(target) {
+    let Some(module) = graph.modules.get(target) else {
         return Err(format!(
             "module {target} is not in the resolved dependency graph"
         ));
-    }
+    };
     for root in graph.root.keys() {
         if let Some(path) = shortest_path(graph, root, target) {
             println!("{}", path.join(" -> "));
         }
+    }
+    if let Some(candidate) = &module.local_candidate {
+        println!("candidate:");
+        println!("  source: local ({})", candidate.path.display());
+        println!("  replaces: {}", candidate.declared_reference);
+        println!("  commit: {}", candidate.commit_label());
+        println!("  status: {}", candidate.status_label());
     }
     if let Some(requests) = graph.requests.get(target) {
         println!("requests:");
@@ -2161,6 +2407,7 @@ mod tests {
             source: root.join("source"),
             link_target: realization.clone(),
             dependencies: Default::default(),
+            local_candidate: None,
         };
         write_native_receipt(&module, &realization, "build-key", "0.13.72").unwrap();
         assert_eq!(
@@ -2307,6 +2554,7 @@ mod tests {
             ci: false,
             strict: false,
             build_native: false,
+            local_overrides: Default::default(),
         };
         let result =
             install_project_view_with(&graph, &options, |_| Err("registration failed".to_string()));
@@ -2393,6 +2641,7 @@ mod tests {
             source: dir.clone(),
             link_target: dir,
             dependencies: BTreeMap::new(),
+            local_candidate: None,
         };
         let graph = ResolvedGraph {
             root: BTreeMap::new(),
@@ -2436,6 +2685,159 @@ mod tests {
         };
         let err = verify_module_targets(&empty_graph, "wasm").unwrap_err();
         assert!(err.contains("cannot be empty"), "unexpected error: {err}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_candidate_view_fails_published_verify_and_resets_cleanly() {
+        use super::{
+            LocalCandidateInfo, caps_state_has_local_candidates, check_project_view,
+            install_project_view, verify_project_view,
+        };
+        use std::collections::BTreeMap;
+        use std::process::Command;
+
+        let root =
+            std::env::temp_dir().join(format!("calcit-caps-local-reset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project_root = root.join("project");
+        let modules_dir = root.join("modules");
+        let store_source = root.join("module-caches/git/org/demo/commit1/source");
+        let candidate_dir = root.join("candidate-demo");
+        fs::create_dir_all(&project_root).unwrap();
+        fs::create_dir_all(&store_source).unwrap();
+        fs::create_dir_all(&candidate_dir).unwrap();
+        fs::write(store_source.join("deps.cirru"), "{} (:dependencies $ {})\n").unwrap();
+        fs::write(
+            candidate_dir.join("deps.cirru"),
+            "{} (:dependencies $ {})\n",
+        )
+        .unwrap();
+
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Caps Tests"],
+            vec!["config", "user.email", "caps-tests@example.invalid"],
+            vec!["add", "deps.cirru"],
+            vec!["commit", "-m", "store fixture"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&store_source)
+                    .args(&args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let store_commit = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&store_source)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let candidate_path = fs::canonicalize(&candidate_dir).unwrap();
+        let candidate_graph = ResolvedGraph {
+            root: BTreeMap::from([("org/demo".to_owned(), "0.7.41".to_owned())]),
+            modules: BTreeMap::from([(
+                "org/demo".to_owned(),
+                ResolvedModule {
+                    repository: "org/demo".to_owned(),
+                    reference: "local".to_owned(),
+                    commit: "none".to_owned(),
+                    kind: RefKind::LocalCandidate,
+                    source: candidate_path.clone(),
+                    link_target: candidate_path.clone(),
+                    dependencies: BTreeMap::new(),
+                    local_candidate: Some(LocalCandidateInfo {
+                        path: candidate_path.clone(),
+                        declared_reference: "0.7.41".to_owned(),
+                        commit: None,
+                        dirty: None,
+                        dirty_entries: vec![],
+                    }),
+                },
+            )]),
+            requests: BTreeMap::new(),
+            warnings: vec!["warning: local candidate override for org/demo".to_owned()],
+        };
+        let candidate_options = GraphOptions {
+            project_root: project_root.clone(),
+            modules_dir: modules_dir.clone(),
+            calcit_version: "0.30.1".to_owned(),
+            ci: false,
+            strict: false,
+            build_native: false,
+            local_overrides: BTreeMap::from([("org/demo".to_owned(), candidate_path.clone())]),
+        };
+
+        install_project_view(&candidate_graph, &candidate_options).unwrap();
+        assert!(caps_state_has_local_candidates(&project_root));
+        assert_eq!(
+            check_project_view(&candidate_graph, &candidate_options).unwrap(),
+            0
+        );
+        assert_eq!(
+            verify_project_view(&candidate_graph, &candidate_options).unwrap(),
+            0
+        );
+
+        let published_graph = ResolvedGraph {
+            root: BTreeMap::from([("org/demo".to_owned(), "0.7.41".to_owned())]),
+            modules: BTreeMap::from([(
+                "org/demo".to_owned(),
+                ResolvedModule {
+                    repository: "org/demo".to_owned(),
+                    reference: "0.7.41".to_owned(),
+                    commit: store_commit,
+                    kind: RefKind::Tag,
+                    source: store_source.clone(),
+                    link_target: store_source.clone(),
+                    dependencies: BTreeMap::new(),
+                    local_candidate: None,
+                },
+            )]),
+            requests: BTreeMap::new(),
+            warnings: vec![],
+        };
+        let published_options = GraphOptions {
+            project_root: project_root.clone(),
+            modules_dir,
+            calcit_version: "0.30.1".to_owned(),
+            ci: false,
+            strict: false,
+            build_native: false,
+            local_overrides: BTreeMap::new(),
+        };
+        assert_eq!(
+            check_project_view(&published_graph, &published_options).unwrap(),
+            1
+        );
+        assert_eq!(
+            verify_project_view(&published_graph, &published_options).unwrap(),
+            1
+        );
+
+        install_project_view(&published_graph, &published_options).unwrap();
+        assert!(!caps_state_has_local_candidates(&project_root));
+        assert_eq!(
+            check_project_view(&published_graph, &published_options).unwrap(),
+            0
+        );
+        assert_eq!(
+            verify_project_view(&published_graph, &published_options).unwrap(),
+            0
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

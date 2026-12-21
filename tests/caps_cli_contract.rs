@@ -918,3 +918,363 @@ fn upgrade_all_preserves_top_level_package_and_targets_fields() {
         Edn::from(vec![Edn::tag("browser"), Edn::tag("node")])
     );
 }
+
+#[test]
+fn local_candidate_override_supports_install_tree_why_status_verify_and_dirty_tracking() {
+    let dir = TestDir::new("local-candidate-flow");
+    let modules_dir = dir.path().join("modules");
+    let cache_root = dir.path().join("module-caches");
+
+    let consumer_dir = dir.path().join("consumer");
+    let ui_candidate = dir.path().join("respo-ui.calcit");
+    let respo_candidate = dir.path().join("respo.calcit");
+    fs::create_dir_all(&consumer_dir).expect("create consumer dir");
+    fs::create_dir_all(&ui_candidate).expect("create ui candidate dir");
+    fs::create_dir_all(&respo_candidate).expect("create respo candidate dir");
+
+    let consumer_deps = consumer_dir.join("deps.cirru");
+    let consumer_deps_content = "{} (:version |0.0.37) (:calcit-version |0.30.1)\n  :dependencies $ {}\n    |Respo/respo-ui.calcit |0.7.41\n    |Respo/respo.calcit |0.16.100\n";
+    fs::write(&consumer_deps, consumer_deps_content).expect("write consumer deps");
+
+    fs::write(
+        ui_candidate.join("deps.cirru"),
+        "{} (:version |0.8.0-rc.1) (:calcit-version |0.30.1) (:dependencies $ {} (|Respo/respo.calcit |0.16.124))\n",
+    )
+    .expect("write ui candidate deps");
+    fs::write(
+        ui_candidate.join("calcit.cirru"),
+        "{} (:package |respo-ui) (:targets $ [] :browser :node)\n",
+    )
+    .expect("write ui candidate snapshot");
+    initialize_git_fixture(&ui_candidate);
+    assert!(
+        run_git(&ui_candidate, &["add", "calcit.cirru"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&ui_candidate, &["commit", "-m", "add snapshot"])
+            .status
+            .success()
+    );
+    let ui_commit = String::from_utf8(run_git(&ui_candidate, &["rev-parse", "HEAD"]).stdout)
+        .expect("UTF-8 commit")
+        .trim()
+        .to_owned();
+
+    fs::write(
+        respo_candidate.join("deps.cirru"),
+        "{} (:version |0.16.124) (:calcit-version |0.30.1) (:dependencies $ {})\n",
+    )
+    .expect("write respo candidate deps");
+    initialize_git_fixture(&respo_candidate);
+
+    let ui_override = format!("Respo/respo-ui.calcit={}", ui_candidate.display());
+    let respo_override = format!("Respo/respo.calcit={}", respo_candidate.display());
+
+    let run_consumer = |extra_args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_caps"))
+            .current_dir(&consumer_dir)
+            .env("CALCIT_MODULES_DIR", &modules_dir)
+            .args([
+                "--calcit-version",
+                "0.30.1",
+                "--override",
+                &ui_override,
+                "--override",
+                &respo_override,
+            ])
+            .args(extra_args)
+            .output()
+            .expect("run caps with local candidate overrides")
+    };
+
+    // 1. Default install creates an isolated project view without mutating deps.cirru or global cache.
+    let install = run_consumer(&[]);
+    assert!(
+        install.status.success(),
+        "install failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let install_stdout = String::from_utf8_lossy(&install.stdout);
+    let install_stderr = String::from_utf8_lossy(&install.stderr);
+    assert!(
+        install_stdout.contains("including 2 local candidate override(s)")
+            && install_stdout.contains("caps reset"),
+        "unexpected install stdout:\n{install_stdout}"
+    );
+    assert!(
+        install_stderr.contains("local candidate override for Respo/respo-ui.calcit")
+            && install_stderr.contains(&ui_commit)
+            && install_stderr.contains("clean")
+            && install_stderr.contains("replaces 0.7.41")
+            && install_stderr.contains("selected Respo/respo.calcit@0.16.124")
+            && install_stderr.contains("0.16.124 by Respo/respo-ui.calcit@local"),
+        "unexpected install stderr:\n{install_stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&consumer_deps).expect("re-read consumer deps"),
+        consumer_deps_content,
+        "local candidate install must not mutate consumer deps.cirru"
+    );
+    assert!(
+        !cache_root.exists(),
+        "pure local candidate install must not mutate global module-caches"
+    );
+
+    let linked_ui = fs::canonicalize(consumer_dir.join(".calcit/modules/respo-ui.calcit"))
+        .expect("resolve linked ui candidate");
+    assert_eq!(
+        linked_ui,
+        fs::canonicalize(&ui_candidate).expect("canonical ui candidate")
+    );
+    let state_content = fs::read_to_string(consumer_dir.join(".calcit/caps-state.cirru"))
+        .expect("read caps-state.cirru");
+    let state_edn = cirru_edn::parse(&state_content).expect("parse caps-state.cirru");
+    let state_map = state_edn.view_map().expect("state map");
+    assert!(
+        state_map.contains_key("local-candidates"),
+        "caps-state.cirru should record :local-candidates"
+    );
+    let modules_map = state_map
+        .get_or_nil("modules")
+        .view_map()
+        .expect("modules map");
+    let ui_state = modules_map
+        .get_or_nil("Respo/respo-ui.calcit")
+        .view_map()
+        .expect("ui module state");
+    assert_eq!(
+        ui_state.get_or_nil("source-kind"),
+        Edn::tag("local-candidate")
+    );
+    assert_eq!(ui_state.get_or_nil("ref"), Edn::str("local"));
+    assert_eq!(ui_state.get_or_nil("declared-ref"), Edn::str("0.7.41"));
+    assert_eq!(ui_state.get_or_nil("commit"), Edn::str(ui_commit.as_str()));
+    assert_eq!(ui_state.get_or_nil("dirty"), Edn::Bool(false));
+
+    // 2. `tree` and `why` clearly show original declared refs vs active local candidates.
+    let tree = run_consumer(&["tree"]);
+    assert!(tree.status.success());
+    let tree_stdout = String::from_utf8_lossy(&tree.stdout);
+    assert!(
+        tree_stdout.contains("Respo/respo-ui.calcit@local")
+            && tree_stdout.contains("replaces 0.7.41")
+            && tree_stdout.contains(&ui_commit)
+            && tree_stdout.contains("Respo/respo.calcit@local")
+            && tree_stdout.contains("replaces 0.16.124"),
+        "unexpected tree output:\n{tree_stdout}"
+    );
+
+    let why = run_consumer(&["why", "Respo/respo.calcit"]);
+    assert!(why.status.success());
+    let why_stdout = String::from_utf8_lossy(&why.stdout);
+    assert!(
+        why_stdout.contains("candidate:")
+            && why_stdout.contains("replaces: 0.16.124")
+            && why_stdout.contains("0.16.100 by root")
+            && why_stdout.contains("0.16.124 by Respo/respo-ui.calcit@local"),
+        "unexpected why output:\n{why_stdout}"
+    );
+
+    // 3. `status` and `verify` succeed with honest candidate provenance and enforce target/toolchain gates.
+    let status = run_consumer(&["status"]);
+    assert!(status.status.success());
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("local candidate")
+            && String::from_utf8_lossy(&status.stdout).contains("clean")
+    );
+
+    let verify = run_consumer(&["verify"]);
+    assert!(verify.status.success());
+    let verify_stdout = String::from_utf8_lossy(&verify.stdout);
+    assert!(
+        verify_stdout.contains("candidate: Respo/respo-ui.calcit")
+            && verify_stdout.contains("not a release-grade immutable store verification"),
+        "unexpected verify output:\n{verify_stdout}"
+    );
+
+    assert!(
+        run_consumer(&["verify", "--target", "browser"])
+            .status
+            .success()
+    );
+    let wasm_verify = run_consumer(&["verify", "--target", "wasm"]);
+    assert!(
+        !wasm_verify.status.success(),
+        "verify --target wasm should reject browser/node-only candidate"
+    );
+
+    let mismatched_toolchain = Command::new(env!("CARGO_BIN_EXE_caps"))
+        .current_dir(&consumer_dir)
+        .env("CALCIT_MODULES_DIR", &modules_dir)
+        .args([
+            "--calcit-version",
+            "0.30.2",
+            "--override",
+            &ui_override,
+            "--override",
+            &respo_override,
+            "verify",
+            "--toolchain",
+        ])
+        .output()
+        .expect("run verify --toolchain with mismatched version");
+    assert!(!mismatched_toolchain.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatched_toolchain.stderr).contains("Calcit toolchain mismatch")
+    );
+
+    // 4. Local candidate dirty state is reported immediately.
+    fs::write(ui_candidate.join("dirty.txt"), "uncommitted change\n")
+        .expect("create dirty file in candidate");
+    let dirty_verify = run_consumer(&["verify"]);
+    assert!(dirty_verify.status.success());
+    assert!(
+        String::from_utf8_lossy(&dirty_verify.stdout).contains("dirty (1 change(s))"),
+        "dirty candidate status should be reported:\n{}",
+        String::from_utf8_lossy(&dirty_verify.stdout)
+    );
+}
+
+#[test]
+fn local_candidate_override_rejects_strict_incomparable_conflicts_unused_and_mutating_commands() {
+    let dir = TestDir::new("local-candidate-guards");
+    let modules_dir = dir.path().join("modules");
+    let consumer_dir = dir.path().join("consumer");
+    let a_dir = dir.path().join("a");
+    let b_dir = dir.path().join("b");
+    let leaf_dir = dir.path().join("leaf");
+    let unused_dir = dir.path().join("unused");
+    for path in [&consumer_dir, &a_dir, &b_dir, &leaf_dir, &unused_dir] {
+        fs::create_dir_all(path).expect("create fixture dir");
+    }
+
+    let consumer_deps = consumer_dir.join("deps.cirru");
+    let consumer_deps_content = "{} (:version |1.0.0) (:calcit-version |0.30.1)\n  :dependencies $ {}\n    |org/a |1.0.0\n    |org/b |1.0.0\n";
+    fs::write(&consumer_deps, consumer_deps_content).expect("write consumer deps");
+    fs::write(
+        a_dir.join("deps.cirru"),
+        "{} (:dependencies $ {} (|org/leaf |main))\n",
+    )
+    .expect("write a deps");
+    fs::write(
+        b_dir.join("deps.cirru"),
+        "{} (:dependencies $ {} (|org/leaf |next))\n",
+    )
+    .expect("write b deps");
+    fs::write(leaf_dir.join("deps.cirru"), "{} (:dependencies $ {})\n").expect("write leaf deps");
+
+    let a_ov = format!("org/a={}", a_dir.display());
+    let b_ov = format!("org/b={}", b_dir.display());
+    let leaf_ov = format!("org/leaf={}", leaf_dir.display());
+    let unused_ov = format!("org/unused={}", unused_dir.display());
+
+    // Incomparable transitive refs must still fail even when org/leaf is overridden locally.
+    let conflict = Command::new(env!("CARGO_BIN_EXE_caps"))
+        .current_dir(&consumer_dir)
+        .env("CALCIT_MODULES_DIR", &modules_dir)
+        .args([
+            "--calcit-version",
+            "0.30.1",
+            "--override",
+            &a_ov,
+            "--override",
+            &b_ov,
+            "--override",
+            &leaf_ov,
+            "tree",
+        ])
+        .output()
+        .expect("run caps tree with incomparable transitive refs");
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("cannot choose between incomparable refs for org/leaf"),
+        "expected incomparable ref error:\n{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+
+    // Fix b to agree with a, then test --strict and unused override rejection.
+    fs::write(
+        b_dir.join("deps.cirru"),
+        "{} (:dependencies $ {} (|org/leaf |main))\n",
+    )
+    .expect("align b deps");
+
+    let strict = Command::new(env!("CARGO_BIN_EXE_caps"))
+        .current_dir(&consumer_dir)
+        .env("CALCIT_MODULES_DIR", &modules_dir)
+        .args([
+            "--calcit-version",
+            "0.30.1",
+            "--strict",
+            "--override",
+            &a_ov,
+            "--override",
+            &b_ov,
+            "--override",
+            &leaf_ov,
+            "tree",
+        ])
+        .output()
+        .expect("run strict caps tree with overrides");
+    assert!(!strict.status.success());
+    assert!(
+        String::from_utf8_lossy(&strict.stderr)
+            .contains("strict dependency resolution rejected warnings")
+    );
+
+    let unused = Command::new(env!("CARGO_BIN_EXE_caps"))
+        .current_dir(&consumer_dir)
+        .env("CALCIT_MODULES_DIR", &modules_dir)
+        .args([
+            "--calcit-version",
+            "0.30.1",
+            "--override",
+            &a_ov,
+            "--override",
+            &b_ov,
+            "--override",
+            &leaf_ov,
+            "--override",
+            &unused_ov,
+            "tree",
+        ])
+        .output()
+        .expect("run caps tree with unused override");
+    assert!(!unused.status.success());
+    assert!(
+        String::from_utf8_lossy(&unused.stderr).contains("local candidate override for org/unused")
+    );
+
+    // Mutating commands must reject --override without changing deps.cirru.
+    for subcmd in [
+        vec!["add", "org/a"],
+        vec!["remove", "org/a"],
+        vec!["version", "get"],
+        vec!["clean"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_caps"))
+            .current_dir(&consumer_dir)
+            .env("CALCIT_MODULES_DIR", &modules_dir)
+            .args(["--calcit-version", "0.30.1", "--override", &a_ov])
+            .args(&subcmd)
+            .output()
+            .expect("run mutating subcommand with --override");
+        assert!(
+            !output.status.success(),
+            "expected {subcmd:?} to reject --override"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--override is only supported for"),
+            "unexpected stderr for {subcmd:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&consumer_deps).expect("re-read consumer deps"),
+        consumer_deps_content
+    );
+}
