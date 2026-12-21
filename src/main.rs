@@ -15,7 +15,7 @@ use cirru_edn::Edn;
 use colored::*;
 use semver::Version;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -120,6 +120,9 @@ pub fn main() -> Result<(), String> {
     if let Some(SubCommand::Tree(opts)) = &cli_args.subcommand
         && let Some(workspace) = &opts.workspace
     {
+        if !cli_args.overrides.is_empty() {
+            return Err("--override cannot be combined with `tree --workspace`".to_owned());
+        }
         workspace_plan::run_workspace_plan(
             workspace,
             opts.remote_evidence.as_deref(),
@@ -132,8 +135,11 @@ pub fn main() -> Result<(), String> {
     {
         return Err("tree --format and --remote-evidence require --workspace".to_owned());
     }
+    validate_override_command_scope(&cli_args)?;
     let global_modules_dir = modules_dir(&cli_args)?;
-    write_modules_agents(&global_modules_dir)?;
+    if cli_args.overrides.is_empty() {
+        write_modules_agents(&global_modules_dir)?;
+    }
     if cli_args.pull_branch {
         eprintln!(
             "[Warn] --pull-branch is deprecated; branch refs are always resolved from the remote"
@@ -340,11 +346,20 @@ pub fn main() -> Result<(), String> {
                 print_warnings(&graph);
                 let graph_options = graph_options(&deps, &cli_args, true)?;
                 install_project_view(&graph, &graph_options)?;
-                println!(
-                    "restored {} module link(s) under {}",
-                    graph.modules.len(),
-                    graph_options.project_root.join(".calcit/modules").display()
-                );
+                if graph_options.local_overrides.is_empty() {
+                    println!(
+                        "restored {} module link(s) under {}",
+                        graph.modules.len(),
+                        graph_options.project_root.join(".calcit/modules").display()
+                    );
+                } else {
+                    println!(
+                        "restored {} module link(s) under {} (including {} local candidate override(s); run `caps reset` without --override to restore the published view)",
+                        graph.modules.len(),
+                        graph_options.project_root.join(".calcit/modules").display(),
+                        graph_options.local_overrides.len()
+                    );
+                }
             }
             Some(SubCommand::Download(dep_names)) => {
                 unreachable!("already handled: {:?}", dep_names);
@@ -374,12 +389,99 @@ fn download_deps(deps: PackageDeps, options: TopLevelCaps) -> Result<(), String>
     let graph = resolve_graph(&deps, &graph_options)?;
     print_warnings(&graph);
     install_project_view(&graph, &graph_options)?;
-    println!(
-        "installed {} module(s) into {}",
-        graph.modules.len(),
-        graph_options.project_root.join(".calcit/modules").display()
-    );
+    if graph_options.local_overrides.is_empty() {
+        println!(
+            "installed {} module(s) into {}",
+            graph.modules.len(),
+            graph_options.project_root.join(".calcit/modules").display()
+        );
+    } else {
+        println!(
+            "installed {} module(s) into {} (including {} local candidate override(s); run `caps reset` to restore the published view)",
+            graph.modules.len(),
+            graph_options.project_root.join(".calcit/modules").display(),
+            graph_options.local_overrides.len()
+        );
+    }
     Ok(())
+}
+
+fn validate_override_command_scope(options: &TopLevelCaps) -> Result<(), String> {
+    if options.overrides.is_empty() {
+        return Ok(());
+    }
+    match &options.subcommand {
+        None
+        | Some(SubCommand::Tree(_))
+        | Some(SubCommand::Why(_))
+        | Some(SubCommand::Status(_))
+        | Some(SubCommand::Verify(_))
+        | Some(SubCommand::Reset(_)) => Ok(()),
+        Some(SubCommand::Add(_))
+        | Some(SubCommand::Remove(_))
+        | Some(SubCommand::Outdated(_))
+        | Some(SubCommand::Upgrade(_))
+        | Some(SubCommand::Version(_))
+        | Some(SubCommand::Download(_))
+        | Some(SubCommand::Clean(_)) => Err(
+            "--override is only supported for install, tree, why, status, verify, and reset; it does not mutate deps.cirru or the global module store"
+                .to_owned(),
+        ),
+    }
+}
+
+fn parse_local_overrides(
+    raw_overrides: &[String],
+    global_modules_dir: &Path,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut overrides = BTreeMap::new();
+    let cache_root = global_modules_dir
+        .parent()
+        .unwrap_or(global_modules_dir)
+        .join("module-caches");
+    let canonical_cache_root = fs::canonicalize(&cache_root).ok();
+    for raw in raw_overrides {
+        let Some((raw_package, raw_path)) = raw.split_once('=') else {
+            return Err(format!(
+                "invalid --override '{raw}', expected <owner/repo>=<local-path>"
+            ));
+        };
+        if raw_package.trim().is_empty() || raw_path.trim().is_empty() {
+            return Err(format!(
+                "invalid --override '{raw}', expected <owner/repo>=<local-path>"
+            ));
+        }
+        let repository = normalize_package_name(raw_package)?;
+        let candidate_path = fs::canonicalize(raw_path).map_err(|error| {
+            format!(
+                "invalid --override for {repository}: local path '{raw_path}' cannot be resolved: {error}"
+            )
+        })?;
+        if !candidate_path.is_dir() {
+            return Err(format!(
+                "invalid --override for {repository}: local path '{}' is not a directory",
+                candidate_path.display()
+            ));
+        }
+        if let Some(cache) = &canonical_cache_root
+            && candidate_path.starts_with(cache)
+        {
+            return Err(format!(
+                "invalid --override for {repository}: local path '{}' must not point inside the immutable module cache {}",
+                candidate_path.display(),
+                cache.display()
+            ));
+        }
+        if overrides
+            .insert(repository.clone(), candidate_path)
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate --override for {repository}; specify each package at most once"
+            ));
+        }
+    }
+    Ok(overrides)
 }
 
 fn install_graph_options(
@@ -397,6 +499,8 @@ fn graph_options(
     build_native: bool,
 ) -> Result<GraphOptions, String> {
     let project_root = project_root_from_input(&options.input)?;
+    let global_modules_dir = modules_dir(options)?;
+    let local_overrides = parse_local_overrides(&options.overrides, &global_modules_dir)?;
     let calcit_version = deps
         .calcit_version
         .clone()
@@ -404,11 +508,12 @@ fn graph_options(
         .unwrap_or_else(|| detected_calcit_version(options).map(|detected| detected.version))?;
     Ok(GraphOptions {
         project_root,
-        modules_dir: modules_dir(options)?,
+        modules_dir: global_modules_dir,
         calcit_version,
         ci: options.ci,
         strict: options.strict,
         build_native,
+        local_overrides,
     })
 }
 
@@ -654,6 +759,10 @@ struct TopLevelCaps {
     /// reject branch and version-conflict warnings
     #[argh(switch)]
     strict: bool,
+
+    /// temporarily override a dependency with a local candidate directory (`owner/repo=path`)
+    #[argh(option, long = "override")]
+    overrides: Vec<String>,
 
     /// input file
     #[argh(positional, default = "\"deps.cirru\".to_owned()")]
@@ -1472,6 +1581,7 @@ mod tests {
             ci: true,
             local_debug: false,
             strict: false,
+            overrides: vec![],
             input: "deps.cirru".to_owned(),
         };
         let deps = PackageDeps {
@@ -1875,5 +1985,118 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn parse_local_overrides_validates_syntax_paths_duplicates_and_store_boundary() {
+        let root = std::env::temp_dir().join(format!(
+            "calcit-caps-parse-overrides-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let modules_dir = root.join("modules");
+        let cache_dir = root.join("module-caches/git/org/demo/abc/source");
+        let candidate_dir = root.join("candidate");
+        let regular_file = root.join("not-a-dir.txt");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&candidate_dir).unwrap();
+        std::fs::write(&regular_file, "hello").unwrap();
+
+        let parsed = super::parse_local_overrides(
+            &[format!(
+                "https://github.com/Respo/respo-ui.calcit.git={}",
+                candidate_dir.display()
+            )],
+            &modules_dir,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.get("Respo/respo-ui.calcit"),
+            Some(&std::fs::canonicalize(&candidate_dir).unwrap())
+        );
+
+        assert!(
+            super::parse_local_overrides(&["missing-equals".to_owned()], &modules_dir)
+                .unwrap_err()
+                .contains("expected <owner/repo>=<local-path>")
+        );
+        assert!(
+            super::parse_local_overrides(&["=some/path".to_owned()], &modules_dir)
+                .unwrap_err()
+                .contains("expected <owner/repo>=<local-path>")
+        );
+        assert!(
+            super::parse_local_overrides(
+                &[format!("org/demo={}", root.join("missing").display())],
+                &modules_dir
+            )
+            .unwrap_err()
+            .contains("cannot be resolved")
+        );
+        assert!(
+            super::parse_local_overrides(
+                &[format!("org/demo={}", regular_file.display())],
+                &modules_dir
+            )
+            .unwrap_err()
+            .contains("is not a directory")
+        );
+        assert!(
+            super::parse_local_overrides(
+                &[format!("org/demo={}", cache_dir.display())],
+                &modules_dir
+            )
+            .unwrap_err()
+            .contains("immutable module cache")
+        );
+        assert!(
+            super::parse_local_overrides(
+                &[
+                    format!("org/demo={}", candidate_dir.display()),
+                    format!(
+                        "https://github.com/org/demo.git={}",
+                        candidate_dir.display()
+                    ),
+                ],
+                &modules_dir
+            )
+            .unwrap_err()
+            .contains("duplicate --override")
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn override_command_scope_allows_view_commands_and_rejects_mutating_commands() {
+        for args in [
+            vec!["--override", "org/demo=/tmp"],
+            vec!["--override", "org/demo=/tmp", "tree"],
+            vec!["--override", "org/demo=/tmp", "why", "org/demo"],
+            vec!["--override", "org/demo=/tmp", "status"],
+            vec!["--override", "org/demo=/tmp", "verify"],
+            vec!["--override", "org/demo=/tmp", "reset"],
+        ] {
+            let parsed = TopLevelCaps::from_args(&["caps"], &args).unwrap();
+            assert!(
+                super::validate_override_command_scope(&parsed).is_ok(),
+                "expected {args:?} to be allowed"
+            );
+        }
+        for args in [
+            vec!["--override", "org/demo=/tmp", "add", "org/demo"],
+            vec!["--override", "org/demo=/tmp", "remove", "org/demo"],
+            vec!["--override", "org/demo=/tmp", "outdated"],
+            vec!["--override", "org/demo=/tmp", "upgrade", "--all"],
+            vec!["--override", "org/demo=/tmp", "version", "get"],
+            vec!["--override", "org/demo=/tmp", "download", "org/demo@main"],
+            vec!["--override", "org/demo=/tmp", "clean"],
+        ] {
+            let parsed = TopLevelCaps::from_args(&["caps"], &args).unwrap();
+            assert!(
+                super::validate_override_command_scope(&parsed).is_err(),
+                "expected {args:?} to be rejected"
+            );
+        }
     }
 }

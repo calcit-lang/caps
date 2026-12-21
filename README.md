@@ -30,6 +30,10 @@ caps status
 caps verify --toolchain
 caps verify --target wasm
 caps verify --world realtime
+caps --override Respo/respo-ui.calcit=../respo-ui.calcit
+caps --override Respo/respo-ui.calcit=../respo-ui.calcit tree
+caps --override Respo/respo-ui.calcit=../respo-ui.calcit verify --toolchain
+caps reset
 caps upgrade --all
 ```
 
@@ -54,6 +58,35 @@ accepts an explicit manifest path as the positional input.
 `--calcit-version <version>` 覆盖探测结果。
 
 稳定边界、恢复语义与迁移矩阵见 [extraction contract](docs/extraction-contract.md)。
+
+### 消费者验收的本地候选覆盖（`--override`）
+
+类库发版前需要用真实消费者验收本地未发布候选时，可在消费者项目中通过可重复选项
+`--override <owner/repo>=<local-path>` 建立隔离的项目本地模块视图，无需手工拼装
+`.calcit/modules/` symlink 或改写消费者 `deps.cirru`：
+
+```bash
+# 在消费者仓库中以本地候选安装并审计视图（不修改 deps.cirru 与全局 module-caches）
+caps --override Respo/respo-ui.calcit=../respo-ui.calcit
+caps --override Respo/respo-ui.calcit=../respo-ui.calcit tree
+caps --override Respo/respo-ui.calcit=../respo-ui.calcit why Respo/respo-ui.calcit
+caps --override Respo/respo-ui.calcit=../respo-ui.calcit status
+caps --override Respo/respo-ui.calcit=../respo-ui.calcit verify --toolchain
+
+# 验收结束后恢复原发布图
+caps reset
+```
+
+- **诚实来源与审计**：`tree`、`why`、`status`、`verify` 与 `.calcit/caps-state.cirru`
+  明确标注 `:local-candidate`、原声明 ref（`replaces <ref>`）、本地路径、Git commit 与
+  `clean`/`dirty` 状态，不伪装成远端 tag 或不可变 store receipt。
+- **保留依赖与工具链检查**：递归依赖仍执行完整冲突检查，不能通过 overlay 静默屏蔽不
+  可比较的 ref 冲突；`verify --toolchain` 与 `--target`/`--world` 检查保持不变。
+- **隔离与默认拒绝**：仅写入当前项目的 `.calcit/` 视图（含本地候选的 native
+  realization），不修改共享 `~/.config/calcit/module-caches/`、消费者源码或 `deps.cirru`；
+  `--strict` 与未传 `--override` 的 `status`/`verify` 默认拒绝本地候选视图；`add`、
+  `remove`、`outdated`、`upgrade`、`version`、`download`、`clean` 与 `tree --workspace`
+  均拒绝 `--override`。
 
 ## Compatibility and releases / 兼容与发布
 
