@@ -907,7 +907,17 @@ fn valid_module_component(component: &str) -> bool {
 }
 
 fn write_deps_file(deps_file: &str, deps: &PackageDeps) -> Result<(), String> {
-    let mut updated_edn = Edn::Map(cirru_edn::EdnMapView::default());
+    let mut updated_edn = if Path::new(deps_file).exists() {
+        let content = fs::read_to_string(deps_file).map_err(|e| e.to_string())?;
+        let parsed =
+            cirru_edn::parse(&content).map_err(|e| format!("failed to parse {deps_file}: {e}"))?;
+        match parsed {
+            Edn::Map(_) => parsed,
+            _ => return Err(format!("expected map in {deps_file}")),
+        }
+    } else {
+        Edn::Map(cirru_edn::EdnMapView::default())
+    };
 
     if let Edn::Map(ref mut map) = updated_edn {
         if let Some(ref version) = deps.version {
@@ -929,6 +939,8 @@ fn write_deps_file(deps_file: &str, deps: &PackageDeps) -> Result<(), String> {
                 dev_deps_map.insert(Edn::str(&**k), Edn::str(&**v));
             }
             map.insert(Edn::tag("dev-dependencies"), Edn::Map(dev_deps_map));
+        } else {
+            map.0.remove(&Edn::tag("dev-dependencies"));
         }
     }
 
@@ -1776,6 +1788,92 @@ mod tests {
                 .map(AsRef::as_ref),
             Some("main")
         );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn update_deps_preserves_package_and_extra_top_level_fields() {
+        let path = std::env::temp_dir().join(format!(
+            "calcit-caps-preserve-metadata-{}.cirru",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "{} (:package |reel) (:version |0.6.10) (:calcit-version |0.13.75) (:targets $ [] :browser :node)\n  :dependencies $ {} (|Respo/respo-ui.calcit |0.7.13)\n    |Respo/respo.calcit |0.16.89\n",
+        )
+        .unwrap();
+
+        let outdated = vec![(
+            Arc::from("Respo/respo.calcit"),
+            Arc::from("0.16.89"),
+            "0.16.90".to_string(),
+        )];
+        super::update_deps_file(&outdated, true, path.to_str().unwrap(), "0.14.0").unwrap();
+
+        let parsed = cirru_edn::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let map = parsed.view_map().unwrap();
+        assert_eq!(map.get_or_nil("package"), cirru_edn::Edn::str("reel"));
+        assert_eq!(map.get_or_nil("version"), cirru_edn::Edn::str("0.6.10"));
+        assert_eq!(
+            map.get_or_nil("calcit-version"),
+            cirru_edn::Edn::str("0.14.0")
+        );
+        assert_eq!(
+            map.get_or_nil("targets"),
+            cirru_edn::Edn::from(vec![
+                cirru_edn::Edn::tag("browser"),
+                cirru_edn::Edn::tag("node"),
+            ])
+        );
+        let restored: PackageDeps = parsed.try_into().unwrap();
+        assert_eq!(
+            restored
+                .dependencies
+                .get("Respo/respo.calcit")
+                .map(AsRef::as_ref),
+            Some("0.16.90")
+        );
+        assert_eq!(
+            restored
+                .dependencies
+                .get("Respo/respo-ui.calcit")
+                .map(AsRef::as_ref),
+            Some("0.7.13")
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn write_deps_removes_empty_dev_dependencies_and_rejects_malformed_existing_file() {
+        let path = std::env::temp_dir().join(format!(
+            "calcit-caps-dev-and-malformed-{}.cirru",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "{} (:package |reel) (:version |1.0.0) (:dependencies $ {}) (:dev-dependencies $ {} (|org/dev |0.1.0))\n",
+        )
+        .unwrap();
+
+        let deps = PackageDeps {
+            version: Some("1.0.0".to_string()),
+            calcit_version: None,
+            dependencies: Default::default(),
+            dev_dependencies: Default::default(),
+        };
+        super::write_deps_file(path.to_str().unwrap(), &deps).unwrap();
+
+        let parsed = cirru_edn::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let map = parsed.view_map().unwrap();
+        assert_eq!(map.get_or_nil("package"), cirru_edn::Edn::str("reel"));
+        assert_eq!(map.get_or_nil("dev-dependencies"), cirru_edn::Edn::Nil);
+
+        let malformed = "[] |not-a-map\n";
+        std::fs::write(&path, malformed).unwrap();
+        let err = super::write_deps_file(path.to_str().unwrap(), &deps).unwrap_err();
+        assert!(err.contains("expected map"), "unexpected error: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+
         std::fs::remove_file(path).unwrap();
     }
 }

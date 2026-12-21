@@ -877,3 +877,44 @@ fn verify_rejects_invalid_or_conflicting_target_and_world_flags() {
     assert!(!bad_world.status.success());
     assert!(String::from_utf8_lossy(&bad_world.stderr).contains("unsupported `--world`"));
 }
+
+#[test]
+fn upgrade_all_preserves_top_level_package_and_targets_fields() {
+    let dir = TestDir::new("upgrade-preserves-package");
+    let deps_path = dir.path().join("deps.cirru");
+    fs::write(
+        &deps_path,
+        "{} (:package |reel) (:version |0.6.10) (:calcit-version |0.13.75) (:targets $ [] :browser :node)\n  :dependencies $ {}\n",
+    )
+    .expect("write deps.cirru");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_caps"))
+        .current_dir(dir.path())
+        .env("CALCIT_MODULES_DIR", dir.path().join("modules"))
+        .args([
+            deps_path.to_str().expect("UTF-8 deps path"),
+            "--calcit-version",
+            "0.14.0",
+            "upgrade",
+            "--all",
+        ])
+        .output()
+        .expect("run caps upgrade --all");
+    assert!(
+        output.status.success(),
+        "upgrade --all failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let updated = fs::read_to_string(&deps_path).expect("read updated deps.cirru");
+    let parsed = cirru_edn::parse(&updated).expect("parse updated deps.cirru");
+    let map = parsed.view_map().expect("deps.cirru map");
+    assert_eq!(map.get_or_nil("package"), Edn::str("reel"));
+    assert_eq!(map.get_or_nil("version"), Edn::str("0.6.10"));
+    assert_eq!(map.get_or_nil("calcit-version"), Edn::str("0.14.0"));
+    assert_eq!(
+        map.get_or_nil("targets"),
+        Edn::from(vec![Edn::tag("browser"), Edn::tag("node")])
+    );
+}
