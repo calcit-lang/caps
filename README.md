@@ -66,20 +66,23 @@ accepts an explicit manifest path as the positional input.
 - production releases are created from verified `main`; the release workflow publishes
   both the crate and an Ubuntu Linux x64 binary with a checksum manifest.
 
-The selected `setup-calcit` consumer version is `0.1.1`, paired with Calcit `0.14.3`.
-Its GitHub Release must contain both `caps` and `caps-release-manifest.json` before the
-consumer change is enabled.
+The selected `setup-calcit` consumer binary `0.1.1` has been verified with both Calcit `0.14.3`
+and Calcit `0.32.1` (Linux CI paths exercised by Calcit Workflow and `calcit.std 0.2.47`).
+`caps 0.1.2` is the latest published patch release on GitHub Releases and crates.io.
+Any release selected by `setup-calcit` must include both `caps` and
+`caps-release-manifest.json` on its GitHub Release before consumer cutover.
 
 | caps release | `deps.cirru :calcit-version` | `@calcit/procs` | Native modules | Support status / 支持状态 |
 | --- | --- | --- | --- | --- |
-| `0.1.1` | exact `0.14.3` | exact `0.14.3` when present | C-safe ABI v1, verified with `calcit_native_ffi 0.1.3` and default features disabled | Release target; GitHub binary and manifest plus cross-project setup smoke required / 发版目标；需验证 GitHub 二进制、manifest 与跨项目 setup smoke |
+| `0.1.1` | exact `0.32.1` | exact `0.32.1` when present | C-safe ABI v1, verified with `calcit_native_ffi 0.1.3` and default features disabled | Verified on Linux CI (Calcit Workflow with `setup-calcit v1.5.0` and `calcit.std 0.2.47`; strict/toolchain, native/JS, and timer lifecycle gates passed; bounded to executed Linux CI paths, not blanket cross-platform or future-version coverage) / Linux CI 已实测通过（Calcit Workflow 搭配 `setup-calcit v1.5.0` 与 `calcit.std 0.2.47`，严格类型/toolchain、native/JS 与 timer 生命周期门禁均通过；仅覆盖已执行的 Linux CI 路径，不代表全平台或未来版本无条件兼容） |
+| `0.1.1` | exact `0.14.3` | exact `0.14.3` when present | C-safe ABI v1, verified with `calcit_native_ffi 0.1.3` and default features disabled | Published stable; GitHub binary and manifest plus cross-project setup smoke verified / 稳定版已发布；GitHub 二进制、manifest 与跨项目 setup smoke 已验证 |
 | `0.1.0` | exact `0.13.72` | exact `0.13.72` when present | C-safe ABI v1, verified with `calcit_native_ffi 0.1.3` and default features disabled | Published stable; isolated crates.io install and fresh-store Calcium native/toolchain smoke passed / 稳定版已发布；隔离安装与 Calcium native/toolchain smoke 通过 |
 | `0.1.0-rc.2` | exact `0.13.72` | exact `0.13.72` when present | C-safe ABI v1, verified with `calcit_native_ffi 0.1.3` and default features disabled | Published candidate; Calcium Workflow and Respo install/tree/status/verify smoke passed / 候选已发布，真实项目 smoke 已通过 |
 
 `caps` can parse other exact Calcit SemVer declarations, but they are not a supported
 release combination until added to this table after cross-project smoke. The installed
 `calcit` and `@calcit/procs`, when present, must exactly match the declared project
-toolchain.
+toolchain; each target platform still requires its own native verification.
 
 Migration and core cutover are tracked by
 [calcit#546](https://github.com/calcit-lang/calcit/issues/546) and
@@ -93,10 +96,11 @@ tracking is in
 兼容边界遵循 extraction contract。native verifier 直接使用关闭默认 features 的
 `calcit_native_ffi 0.1.3`；生产版本只从验证通过的 `main` 发布，同时包含 crate，以及供
 `setup-calcit` 直接下载并校验的 Ubuntu Linux x64 二进制。
-选定给 `setup-calcit` 使用的版本是 `0.1.1`，对应 Calcit `0.14.3`。启用消费端改动前，
-其 GitHub Release 必须同时包含 `caps` 和 `caps-release-manifest.json`。
+`setup-calcit` 已实测使用 `caps 0.1.1` 搭配 Calcit/`@calcit/procs` `0.14.3` 与
+`0.32.1`（Linux CI 路径）；`0.1.2` 为当前最新发布的 patch 版本。启用消费端切换前，
+对应 GitHub Release 必须同时包含 `caps` 和 `caps-release-manifest.json`。
 其他 Calcit SemVer 虽可被解析，但只有经过跨项目 smoke 并加入上表后才构成正式支持
-组合。候选发布与 core cutover 由上述 Issues 追踪。
+组合，且不同目标平台仍需各自的 native 实测。候选发布与 core cutover 由上述 Issues 追踪。
 
 Release evidence / 发布验证：从 crates.io 安装 `calcit-caps 0.1.0-rc.2` 后，
 Calcium Workflow 在 fresh store 上通过 `caps --ci`、`tree`、`status`、
