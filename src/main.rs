@@ -1508,6 +1508,13 @@ fn sync_calcit_procs_package(project_root: &Path, calcit_version: &str) -> Resul
         return Ok(());
     }
 
+    if sync_yarnrc_preapproved_procs(project_root, calcit_version)? {
+        println!(
+            "updated .yarnrc.yml npmPreapprovedPackages for {}",
+            format!("@calcit/procs@{calcit_version}").green()
+        );
+    }
+
     println!("syncing npm package {}...", "@calcit/procs".green());
     let package_spec = format!("@calcit/procs@{calcit_version}");
     let status = Command::new("yarn")
@@ -1527,6 +1534,117 @@ fn sync_calcit_procs_package(project_root: &Path, calcit_version: &str) -> Resul
                 .unwrap_or_else(|| "signal".to_string())
         ))
     }
+}
+
+/// Keeps Yarn 4 `.yarnrc.yml` `npmPreapprovedPackages` aligned with the target `@calcit/procs`
+/// version when `npmMinimalAgeGate` is configured, so fresh Calcit releases are not quarantined
+/// during `caps upgrade --all`.
+fn sync_yarnrc_preapproved_procs(
+    project_root: &Path,
+    calcit_version: &str,
+) -> Result<bool, String> {
+    let yarnrc_path = project_root.join(".yarnrc.yml");
+    if !yarnrc_path.exists() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(&yarnrc_path)
+        .map_err(|e| format!("failed to read {}: {e}", yarnrc_path.display()))?;
+    let Some(updated) = rewrite_yarnrc_preapproved_procs(&content, calcit_version) else {
+        return Ok(false);
+    };
+    fs::write(&yarnrc_path, updated)
+        .map_err(|e| format!("failed to write {}: {e}", yarnrc_path.display()))?;
+    Ok(true)
+}
+
+fn rewrite_yarnrc_preapproved_procs(content: &str, calcit_version: &str) -> Option<String> {
+    let target_spec = format!("@calcit/procs@{calcit_version}");
+    let mut lines: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
+    let has_trailing_newline = content.ends_with('\n');
+
+    let mut header_idx = None;
+    let mut header_indent = 0usize;
+    let mut has_age_gate = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("npmMinimalAgeGate:") {
+            has_age_gate = true;
+        }
+        if trimmed == "npmPreapprovedPackages:" || trimmed.starts_with("npmPreapprovedPackages: ") {
+            header_idx = Some(idx);
+            header_indent = line.len() - trimmed.len();
+        }
+    }
+
+    let header_idx = header_idx?;
+    // Only manage standard block YAML lists (e.g. `npmPreapprovedPackages:\n  - ...`).
+    if lines[header_idx].trim() != "npmPreapprovedPackages:" {
+        return None;
+    }
+
+    let mut block_end = header_idx + 1;
+    let mut item_indent: Option<usize> = None;
+    let mut found_unversioned_or_target = false;
+    let mut replaced_pinned = false;
+
+    while block_end < lines.len() {
+        let line = &lines[block_end];
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            block_end += 1;
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if indent <= header_indent || !trimmed.starts_with("- ") {
+            break;
+        }
+        item_indent.get_or_insert(indent);
+        let raw_item = trimmed[2..].trim();
+        let (quote, unquoted) = if raw_item.len() >= 2
+            && ((raw_item.starts_with('"') && raw_item.ends_with('"'))
+                || (raw_item.starts_with('\'') && raw_item.ends_with('\'')))
+        {
+            (
+                Some(raw_item.as_bytes()[0] as char),
+                &raw_item[1..raw_item.len() - 1],
+            )
+        } else {
+            (None, raw_item)
+        };
+
+        if unquoted == "@calcit/procs" || unquoted == target_spec {
+            found_unversioned_or_target = true;
+        } else if unquoted.starts_with("@calcit/procs@") {
+            let formatted = match quote {
+                Some(q) => format!("{q}{target_spec}{q}"),
+                None => target_spec.clone(),
+            };
+            lines[block_end] = format!("{}- {formatted}", " ".repeat(indent));
+            replaced_pinned = true;
+            found_unversioned_or_target = true;
+        }
+        block_end += 1;
+    }
+
+    if !replaced_pinned {
+        if found_unversioned_or_target || !has_age_gate {
+            return None;
+        }
+        let indent = item_indent.unwrap_or(header_indent + 2);
+        lines.insert(
+            header_idx + 1,
+            format!("{}- \"{target_spec}\"", " ".repeat(indent)),
+        );
+    }
+
+    let mut out = lines.join("\n");
+    if has_trailing_newline {
+        out.push('\n');
+    }
+    if out == content { None } else { Some(out) }
 }
 
 /// Builds the copyable command that initializes `:version` in `deps_file`.
@@ -2262,5 +2380,62 @@ mod tests {
                 "expected {args:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn rewrite_yarnrc_preapproved_procs_updates_pinned_versions_and_preserves_quotes() {
+        let double_quoted =
+            "npmMinimalAgeGate: 60\nnpmPreapprovedPackages:\n  - \"@calcit/procs@0.75.0\"\n";
+        assert_eq!(
+            super::rewrite_yarnrc_preapproved_procs(double_quoted, "0.76.0").as_deref(),
+            Some("npmMinimalAgeGate: 60\nnpmPreapprovedPackages:\n  - \"@calcit/procs@0.76.0\"\n")
+        );
+
+        let single_quoted =
+            "npmMinimalAgeGate: 60\nnpmPreapprovedPackages:\n  - '@calcit/procs@0.75.0'\n";
+        assert_eq!(
+            super::rewrite_yarnrc_preapproved_procs(single_quoted, "0.76.0").as_deref(),
+            Some("npmMinimalAgeGate: 60\nnpmPreapprovedPackages:\n  - '@calcit/procs@0.76.0'\n")
+        );
+
+        let unquoted = "npmPreapprovedPackages:\n  - @calcit/procs@0.75.0\n";
+        assert_eq!(
+            super::rewrite_yarnrc_preapproved_procs(unquoted, "0.76.0").as_deref(),
+            Some("npmPreapprovedPackages:\n  - @calcit/procs@0.76.0\n")
+        );
+    }
+
+    #[test]
+    fn rewrite_yarnrc_preapproved_procs_handles_unversioned_insertion_and_noop() {
+        // Package-level preapproval or already-matching version is left untouched.
+        let unversioned = "npmMinimalAgeGate: 60\nnpmPreapprovedPackages:\n  - \"@calcit/procs\"\n";
+        assert_eq!(
+            super::rewrite_yarnrc_preapproved_procs(unversioned, "0.76.0"),
+            None
+        );
+
+        let already_current =
+            "npmMinimalAgeGate: 60\nnpmPreapprovedPackages:\n  - \"@calcit/procs@0.76.0\"\n";
+        assert_eq!(
+            super::rewrite_yarnrc_preapproved_procs(already_current, "0.76.0"),
+            None
+        );
+
+        // Inserts when npmMinimalAgeGate and npmPreapprovedPackages exist without @calcit/procs.
+        let missing_procs =
+            "npmMinimalAgeGate: 60\nnpmPreapprovedPackages:\n  - \"other-pkg@1.0.0\"\n";
+        assert_eq!(
+            super::rewrite_yarnrc_preapproved_procs(missing_procs, "0.76.0").as_deref(),
+            Some(
+                "npmMinimalAgeGate: 60\nnpmPreapprovedPackages:\n  - \"@calcit/procs@0.76.0\"\n  - \"other-pkg@1.0.0\"\n"
+            )
+        );
+
+        // Does not insert when npmMinimalAgeGate is absent and no pinned @calcit/procs exists.
+        let no_age_gate = "npmPreapprovedPackages:\n  - \"other-pkg@1.0.0\"\n";
+        assert_eq!(
+            super::rewrite_yarnrc_preapproved_procs(no_age_gate, "0.76.0"),
+            None
+        );
     }
 }
