@@ -6,6 +6,7 @@
 
 mod caps_graph;
 mod git;
+mod lockfile;
 mod workspace_plan;
 
 use argh::{self, FromArgs};
@@ -13,9 +14,10 @@ use argh::{self, FromArgs};
 use caps_graph::*;
 use cirru_edn::Edn;
 use colored::*;
+use lockfile::{LOCKFILE_NAME, Lockfile};
 use semver::Version;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -123,6 +125,9 @@ pub fn main() -> Result<(), String> {
         if !cli_args.overrides.is_empty() {
             return Err("--override cannot be combined with `tree --workspace`".to_owned());
         }
+        if cli_args.locked {
+            return Err("--locked cannot be combined with `tree --workspace`".to_owned());
+        }
         workspace_plan::run_workspace_plan(
             workspace,
             opts.remote_evidence.as_deref(),
@@ -136,6 +141,7 @@ pub fn main() -> Result<(), String> {
         return Err("tree --format and --remote-evidence require --workspace".to_owned());
     }
     validate_override_command_scope(&cli_args)?;
+    validate_locked_command_scope(&cli_args)?;
     let global_modules_dir = modules_dir(&cli_args)?;
     if cli_args.overrides.is_empty() {
         write_modules_agents(&global_modules_dir)?;
@@ -174,6 +180,8 @@ pub fn main() -> Result<(), String> {
                 dev_dependencies: Default::default(),
             },
             cli_args,
+            false,
+            LockRefreshMode::Respect,
         )?;
         return Ok(());
     }
@@ -224,15 +232,44 @@ pub fn main() -> Result<(), String> {
                         format!("Failed to parse '{}'", cli_args.input)
                     })?;
                     let updated_deps: PackageDeps = parsed.try_into()?;
-                    download_deps(updated_deps, cli_args)?;
+                    download_deps(updated_deps, cli_args, true, LockRefreshMode::Respect)?;
                 }
             }
             Some(SubCommand::Upgrade(opts)) => {
-                let calcit_version = detected_calcit_version(&cli_args)?.version;
-                let updated = upgrade_packages(deps, &cli_args.input, opts, &calcit_version)?;
-                if updated {
-                    // Re-read deps.cirru and download updated dependencies
-                    println!("\nDownloading updated dependencies...");
+                if opts.all && opts.lock {
+                    return Err(
+                        "cannot combine --all and --lock; --all already refreshes caps.lock.cirru"
+                            .to_owned(),
+                    );
+                }
+                if opts.all && !opts.packages.is_empty() {
+                    return Err("cannot specify package names together with --all".to_owned());
+                }
+                if opts.lock {
+                    let refresh_mode = if opts.packages.is_empty() {
+                        LockRefreshMode::RefreshAll
+                    } else {
+                        let targeted = opts
+                            .packages
+                            .iter()
+                            .map(|p| normalize_package_name(p))
+                            .collect::<Result<BTreeSet<String>, String>>()?;
+                        LockRefreshMode::RefreshPackages(targeted)
+                    };
+                    println!(
+                        "Refreshing {LOCKFILE_NAME} without modifying {}...",
+                        cli_args.input
+                    );
+                    download_deps(deps, cli_args, true, refresh_mode)?;
+                } else {
+                    let calcit_version = detected_calcit_version(&cli_args)?.version;
+                    let (updated, refresh_mode) =
+                        upgrade_packages(deps, &cli_args.input, opts, &calcit_version)?;
+                    if updated {
+                        println!("\nDownloading updated dependencies...");
+                    } else {
+                        println!("\nRefreshing resolved graph and {LOCKFILE_NAME}...");
+                    }
                     let content = fs::read_to_string(&cli_args.input).map_err(|e| e.to_string())?;
                     let parsed = cirru_edn::parse(&content).map_err(|e| {
                         eprintln!("\nFailed to parse '{}':", cli_args.input);
@@ -240,7 +277,7 @@ pub fn main() -> Result<(), String> {
                         format!("Failed to parse '{}'", cli_args.input)
                     })?;
                     let updated_deps: PackageDeps = parsed.try_into()?;
-                    download_deps(updated_deps, cli_args)?;
+                    download_deps(updated_deps, cli_args, true, refresh_mode)?;
                 }
             }
             Some(SubCommand::Add(opts)) => {
@@ -279,7 +316,7 @@ pub fn main() -> Result<(), String> {
                 updated_deps.root_dependencies()?;
                 write_deps_file(&cli_args.input, &updated_deps)?;
                 println!("updated {}", cli_args.input.green());
-                download_deps(updated_deps, cli_args)?;
+                download_deps(updated_deps, cli_args, true, LockRefreshMode::Respect)?;
             }
             Some(SubCommand::Remove(opts)) => {
                 if opts.packages.is_empty() {
@@ -299,7 +336,7 @@ pub fn main() -> Result<(), String> {
 
                 write_deps_file(&cli_args.input, &updated_deps)?;
                 println!("updated {}", cli_args.input.green());
-                download_deps(updated_deps, cli_args)?;
+                download_deps(updated_deps, cli_args, true, LockRefreshMode::Respect)?;
             }
             Some(SubCommand::Status(_)) => {
                 let graph = resolve_for_cli(&deps, &cli_args, false)?;
@@ -368,7 +405,7 @@ pub fn main() -> Result<(), String> {
                 unreachable!("already handled before reading deps.cirru");
             }
             None => {
-                download_deps(deps, cli_args)?;
+                download_deps(deps, cli_args, true, LockRefreshMode::Respect)?;
             }
         }
 
@@ -384,11 +421,24 @@ pub fn main() -> Result<(), String> {
     }
 }
 
-fn download_deps(deps: PackageDeps, options: TopLevelCaps) -> Result<(), String> {
-    let graph_options = install_graph_options(&deps, &options)?;
+fn download_deps(
+    deps: PackageDeps,
+    options: TopLevelCaps,
+    write_lockfile: bool,
+    refresh_lock: LockRefreshMode,
+) -> Result<(), String> {
+    let mut graph_options = install_graph_options(&deps, &options)?;
+    graph_options.refresh_lock = refresh_lock;
     let graph = resolve_graph(&deps, &graph_options)?;
     print_warnings(&graph);
     install_project_view(&graph, &graph_options)?;
+    if write_lockfile && graph_options.local_overrides.is_empty() && !graph_options.locked {
+        let lockfile = Lockfile::from_graph(&graph)?;
+        let lockfile_path = graph_options.project_root.join(LOCKFILE_NAME);
+        if lockfile.write_if_changed(&lockfile_path)? {
+            println!("updated {}", lockfile_path.display());
+        }
+    }
     if graph_options.local_overrides.is_empty() {
         println!(
             "installed {} module(s) into {}",
@@ -404,6 +454,33 @@ fn download_deps(deps: PackageDeps, options: TopLevelCaps) -> Result<(), String>
         );
     }
     Ok(())
+}
+
+fn validate_locked_command_scope(options: &TopLevelCaps) -> Result<(), String> {
+    if !options.locked {
+        return Ok(());
+    }
+    if !options.overrides.is_empty() {
+        return Err("--locked cannot be combined with --override".to_owned());
+    }
+    match &options.subcommand {
+        None
+        | Some(SubCommand::Tree(_))
+        | Some(SubCommand::Why(_))
+        | Some(SubCommand::Status(_))
+        | Some(SubCommand::Verify(_))
+        | Some(SubCommand::Reset(_)) => Ok(()),
+        Some(SubCommand::Add(_))
+        | Some(SubCommand::Remove(_))
+        | Some(SubCommand::Outdated(_))
+        | Some(SubCommand::Upgrade(_))
+        | Some(SubCommand::Version(_))
+        | Some(SubCommand::Download(_))
+        | Some(SubCommand::Clean(_)) => Err(
+            "--locked is only supported for install, tree, why, status, verify, and reset; it forbids modifying deps.cirru or caps.lock.cirru"
+                .to_owned(),
+        ),
+    }
 }
 
 fn validate_override_command_scope(options: &TopLevelCaps) -> Result<(), String> {
@@ -506,12 +583,21 @@ fn graph_options(
         .clone()
         .map(Ok)
         .unwrap_or_else(|| detected_calcit_version(options).map(|detected| detected.version))?;
+    let strict_mode = if options.strict_exact {
+        StrictMode::Exact
+    } else if options.strict {
+        StrictMode::SemVer
+    } else {
+        StrictMode::Off
+    };
     Ok(GraphOptions {
         project_root,
         modules_dir: global_modules_dir,
         calcit_version,
         ci: options.ci,
-        strict: options.strict,
+        strict_mode,
+        locked: options.locked,
+        refresh_lock: LockRefreshMode::Respect,
         build_native,
         local_overrides,
     })
@@ -756,9 +842,17 @@ struct TopLevelCaps {
     #[argh(switch)]
     local_debug: bool,
 
-    /// reject branch and version-conflict warnings
+    /// reject breaking version conflicts, branch refs, and non-SemVer warnings
     #[argh(switch)]
     strict: bool,
+
+    /// reject any version promotion or conflict warning (legacy exact-match strict mode)
+    #[argh(switch)]
+    strict_exact: bool,
+
+    /// require caps.lock.cirru to exist and match deps.cirru without modification
+    #[argh(switch)]
+    locked: bool,
 
     /// temporarily override a dependency with a local candidate directory (`owner/repo=path`)
     #[argh(option, long = "override")]
@@ -890,15 +984,18 @@ struct VersionBumpCaps {
 }
 
 #[derive(FromArgs, PartialEq, Debug, Clone)]
-/// upgrade dependencies
+/// upgrade dependencies and refresh caps.lock.cirru
 #[argh(subcommand, name = "upgrade")]
 struct UpgradeCaps {
     /// packages to upgrade
     #[argh(positional)]
     packages: Vec<String>,
-    /// upgrade all dependencies
+    /// upgrade all direct dependencies, :calcit-version, @calcit/procs, and caps.lock.cirru
     #[argh(switch)]
     all: bool,
+    /// refresh transitive dependencies and caps.lock.cirru without modifying deps.cirru
+    #[argh(switch)]
+    lock: bool,
 }
 
 #[derive(FromArgs, PartialEq, Debug, Clone)]
@@ -1291,7 +1388,7 @@ fn upgrade_packages(
     deps_file: &str,
     opts: &UpgradeCaps,
     calcit_version: &str,
-) -> Result<bool, String> {
+) -> Result<(bool, LockRefreshMode), String> {
     let mut outdated_packages = Vec::new();
     let mut children = vec![];
 
@@ -1305,7 +1402,7 @@ fn upgrade_packages(
     };
 
     if targets.is_empty() && !opts.all {
-        return Err("no packages to upgrade".to_string());
+        return Err("no packages to upgrade; pass package names, --all, or --lock".to_string());
     }
 
     for org_and_folder in &targets {
@@ -1354,6 +1451,27 @@ fn upgrade_packages(
         false
     };
 
+    let project_root = project_root_from_input(deps_file)?;
+    let procs_needs_sync = if opts.all {
+        let package_json = project_root.join("package.json");
+        if package_json.exists() {
+            calcit_version_needs_update
+                || read_procs_manifest_spec(&package_json)?
+                    .is_some_and(|spec| spec != calcit_version)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let refresh_mode = if opts.all {
+        LockRefreshMode::RefreshAll
+    } else {
+        LockRefreshMode::RefreshPackages(targets.iter().map(|t| t.to_string()).collect())
+    };
+
+    let mut updated = false;
     if !outdated_packages.is_empty() || calcit_version_needs_update {
         update_deps_file(
             &outdated_packages,
@@ -1361,15 +1479,17 @@ fn upgrade_packages(
             deps_file,
             calcit_version,
         )?;
-        if opts.all {
-            sync_calcit_procs_package(&project_root_from_input(deps_file)?, calcit_version)?;
-        }
         println!("deps.cirru updated successfully!");
-        Ok(true)
-    } else {
-        println!("Already up to date.");
-        Ok(false)
+        updated = true;
     }
+    if procs_needs_sync {
+        sync_calcit_procs_package(&project_root, calcit_version)?;
+        updated = true;
+    }
+    if !updated {
+        println!("Direct dependencies in deps.cirru are already up to date.");
+    }
+    Ok((updated, refresh_mode))
 }
 
 fn sync_calcit_procs_package(project_root: &Path, calcit_version: &str) -> Result<(), String> {
@@ -1581,6 +1701,8 @@ mod tests {
             ci: true,
             local_debug: false,
             strict: false,
+            strict_exact: false,
+            locked: false,
             overrides: vec![],
             input: "deps.cirru".to_owned(),
         };
@@ -2095,6 +2217,43 @@ mod tests {
             let parsed = TopLevelCaps::from_args(&["caps"], &args).unwrap();
             assert!(
                 super::validate_override_command_scope(&parsed).is_err(),
+                "expected {args:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn locked_command_scope_allows_read_and_install_and_rejects_mutating_or_override() {
+        for args in [
+            vec!["--locked"],
+            vec!["--locked", "--strict"],
+            vec!["--locked", "--strict-exact"],
+            vec!["--locked", "tree"],
+            vec!["--locked", "why", "org/demo"],
+            vec!["--locked", "status"],
+            vec!["--locked", "verify"],
+            vec!["--locked", "reset"],
+        ] {
+            let parsed = TopLevelCaps::from_args(&["caps"], &args).unwrap();
+            assert!(
+                super::validate_locked_command_scope(&parsed).is_ok(),
+                "expected {args:?} to be allowed"
+            );
+        }
+        for args in [
+            vec!["--locked", "--override", "org/demo=/tmp"],
+            vec!["--locked", "add", "org/demo"],
+            vec!["--locked", "remove", "org/demo"],
+            vec!["--locked", "outdated"],
+            vec!["--locked", "upgrade", "--all"],
+            vec!["--locked", "upgrade", "--lock"],
+            vec!["--locked", "version", "get"],
+            vec!["--locked", "download", "org/demo@main"],
+            vec!["--locked", "clean"],
+        ] {
+            let parsed = TopLevelCaps::from_args(&["caps"], &args).unwrap();
+            assert!(
+                super::validate_locked_command_scope(&parsed).is_err(),
                 "expected {args:?} to be rejected"
             );
         }
