@@ -2,6 +2,7 @@
 
 Implements `calcit-lang/caps#23` (tracked under `calcit-lang/calcit#3774`):
 
+- Upgraded `cirru_edn` dependency to `0.8.3`.
 - Added `src/lockfile.rs` implementing deterministic Cirru EDN `caps.lock.cirru`
   (Schema v1) recording `:schema-version` and each module's `:repository`,
   `:reference`, `:ref-kind`, 40-char immutable `:commit` SHA, and `:dependencies`.
