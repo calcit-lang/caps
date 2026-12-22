@@ -1278,3 +1278,613 @@ fn local_candidate_override_rejects_strict_incomparable_conflicts_unused_and_mut
         consumer_deps_content
     );
 }
+
+/// Creates a local bare Git repository at `<remotes_dir>/<owner>/<repo>.git` with tagged commits.
+fn create_remote_repo_with_tags(
+    remotes_dir: &Path,
+    work_dir: &Path,
+    owner: &str,
+    repo: &str,
+    tags: &[(&str, &str)],
+) -> std::collections::BTreeMap<String, String> {
+    let bare_path = remotes_dir.join(owner).join(format!("{repo}.git"));
+    fs::create_dir_all(bare_path.parent().expect("bare parent")).expect("create bare parent");
+    let init_bare = Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&bare_path)
+        .output()
+        .expect("git init --bare");
+    assert!(
+        init_bare.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_bare.stderr)
+    );
+
+    let clone_path = work_dir.join(format!("{owner}-{repo}-work"));
+    fs::create_dir_all(&clone_path).expect("create work dir");
+    assert!(
+        run_git(&clone_path, &["init", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&clone_path, &["config", "user.name", "Caps Tests"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(
+            &clone_path,
+            &["config", "user.email", "caps-tests@example.invalid"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_git(
+            &clone_path,
+            &[
+                "remote",
+                "add",
+                "origin",
+                bare_path.to_str().expect("UTF-8 bare path")
+            ]
+        )
+        .status
+        .success()
+    );
+
+    let mut tag_commits = std::collections::BTreeMap::new();
+    for (tag, deps_content) in tags {
+        fs::write(clone_path.join("deps.cirru"), deps_content).expect("write remote deps.cirru");
+        fs::write(clone_path.join("marker.txt"), format!("{repo}@{tag}\n")).expect("write marker");
+        assert!(run_git(&clone_path, &["add", "."]).status.success());
+        let commit = run_git(&clone_path, &["commit", "-m", &format!("release {tag}")]);
+        assert!(
+            commit.status.success(),
+            "{}",
+            String::from_utf8_lossy(&commit.stderr)
+        );
+        let sha = String::from_utf8(run_git(&clone_path, &["rev-parse", "HEAD"]).stdout)
+            .expect("UTF-8 sha")
+            .trim()
+            .to_owned();
+        assert!(run_git(&clone_path, &["tag", tag]).status.success());
+        tag_commits.insert((*tag).to_owned(), sha);
+    }
+    let push_branches = run_git(&clone_path, &["push", "origin", "--all"]);
+    assert!(
+        push_branches.status.success(),
+        "{}",
+        String::from_utf8_lossy(&push_branches.stderr)
+    );
+    let push_tags = run_git(&clone_path, &["push", "origin", "--tags"]);
+    assert!(
+        push_tags.status.success(),
+        "{}",
+        String::from_utf8_lossy(&push_tags.stderr)
+    );
+    tag_commits
+}
+
+fn run_caps_with_remotes(
+    project_dir: &Path,
+    modules_dir: &Path,
+    remotes_dir: &Path,
+    args: &[&str],
+) -> Output {
+    let remotes_url = format!("file://{}/", remotes_dir.display());
+    Command::new(env!("CARGO_BIN_EXE_caps"))
+        .current_dir(project_dir)
+        .env("CALCIT_MODULES_DIR", modules_dir)
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", format!("url.{remotes_url}.insteadOf"))
+        .env("GIT_CONFIG_VALUE_0", "https://github.com/")
+        .env("GIT_CONFIG_KEY_1", format!("url.{remotes_url}.insteadOf"))
+        .env("GIT_CONFIG_VALUE_1", "git@github.com:")
+        .args(args)
+        .output()
+        .expect("run caps with local remotes")
+}
+
+#[test]
+fn lockfile_generation_offline_cache_fast_path_and_locked_enforcement() {
+    let dir = TestDir::new("lockfile-fast-path");
+    let remotes_dir = dir.path().join("remotes");
+    let work_dir = dir.path().join("work");
+    let modules_dir = dir.path().join("modules");
+    let project_dir = dir.path().join("project");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+
+    let b_commits = create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-b",
+        &[
+            ("0.2.1", "{} (:version |0.2.1) (:dependencies $ {})\n"),
+            ("0.2.2", "{} (:version |0.2.2) (:dependencies $ {})\n"),
+        ],
+    );
+    let a_commits = create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-a",
+        &[(
+            "0.3.0",
+            "{} (:version |0.3.0) (:dependencies $ {} (|org/lib-b |0.2.1))\n",
+        )],
+    );
+
+    let deps_path = project_dir.join("deps.cirru");
+    fs::write(
+        &deps_path,
+        "{} (:version |1.0.0) (:calcit-version |0.32.1)\n  :dependencies $ {}\n    |org/lib-a |0.3.0\n",
+    )
+    .expect("write deps.cirru");
+
+    // 1. --locked must reject when caps.lock.cirru does not exist yet.
+    let missing_lock = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "--locked"],
+    );
+    assert!(!missing_lock.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_lock.stderr).contains("caps.lock.cirru is required"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&missing_lock.stderr)
+    );
+
+    // 2. Normal install without caps.lock.cirru succeeds (zero breakage) and writes caps.lock.cirru.
+    let install = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1"],
+    );
+    assert!(
+        install.status.success(),
+        "install failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let lockfile_path = project_dir.join("caps.lock.cirru");
+    assert!(lockfile_path.exists(), "caps.lock.cirru should be created");
+    let lock_content = fs::read_to_string(&lockfile_path).expect("read caps.lock.cirru");
+    assert!(lock_content.contains(":schema-version |1"));
+    assert!(lock_content.contains(&a_commits["0.3.0"]));
+    assert!(lock_content.contains(&b_commits["0.2.1"]));
+
+    // 3. Offline cache fast-path: point remotes to a nonexistent directory; caps --locked must still succeed
+    //    because module-caches already contains the locked immutable commits (no `git ls-remote`).
+    let unreachable_remotes = dir.path().join("unreachable-remotes");
+    let offline = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &unreachable_remotes,
+        &["--calcit-version", "0.32.1", "--locked"],
+    );
+    assert!(
+        offline.status.success(),
+        "offline fast-path failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&offline.stdout),
+        String::from_utf8_lossy(&offline.stderr)
+    );
+
+    // 4. Modifying deps.cirru without updating caps.lock.cirru must be rejected by --locked
+    //    without mutating caps.lock.cirru.
+    fs::write(
+        &deps_path,
+        "{} (:version |1.0.0) (:calcit-version |0.32.1)\n  :dependencies $ {}\n    |org/lib-a |0.3.0\n    |org/lib-b |0.2.2\n",
+    )
+    .expect("update deps.cirru");
+    let drifted = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "--locked"],
+    );
+    assert!(!drifted.status.success());
+    assert!(
+        String::from_utf8_lossy(&drifted.stderr).contains("caps.lock.cirru is out of date"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&drifted.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&lockfile_path).expect("re-read lockfile"),
+        lock_content,
+        "--locked must not rewrite caps.lock.cirru"
+    );
+}
+
+#[test]
+fn semver_strict_allows_compatible_patch_promotion_and_rejects_breaking_splits() {
+    let dir = TestDir::new("semver-strict");
+    let remotes_dir = dir.path().join("remotes");
+    let work_dir = dir.path().join("work");
+    let modules_dir = dir.path().join("modules");
+    let project_dir = dir.path().join("project");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+
+    create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-b",
+        &[
+            ("0.2.1", "{} (:version |0.2.1) (:dependencies $ {})\n"),
+            ("0.2.2", "{} (:version |0.2.2) (:dependencies $ {})\n"),
+            ("0.3.0", "{} (:version |0.3.0) (:dependencies $ {})\n"),
+        ],
+    );
+    create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-a",
+        &[(
+            "0.3.0",
+            "{} (:version |0.3.0) (:dependencies $ {} (|org/lib-b |0.2.1))\n",
+        )],
+    );
+
+    let deps_path = project_dir.join("deps.cirru");
+    // Compatible patch split: lib-a@0.3.0 -> lib-b@0.2.1, root -> lib-b@0.2.2
+    fs::write(
+        &deps_path,
+        "{} (:version |1.0.0) (:calcit-version |0.32.1)\n  :dependencies $ {}\n    |org/lib-a |0.3.0\n    |org/lib-b |0.2.2\n",
+    )
+    .expect("write compatible deps.cirru");
+
+    let strict_ok = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "--strict"],
+    );
+    assert!(
+        strict_ok.status.success(),
+        "caps --strict should allow compatible 0.2.1 -> 0.2.2 promotion:\nstderr:\n{}",
+        String::from_utf8_lossy(&strict_ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&strict_ok.stderr).contains("SemVer-compatible promotion"),
+        "expected promotion note in stderr:\n{}",
+        String::from_utf8_lossy(&strict_ok.stderr)
+    );
+
+    // Subsequent --strict --locked must also pass.
+    let strict_locked = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "--strict", "--locked"],
+    );
+    assert!(
+        strict_locked.status.success(),
+        "caps --strict --locked failed:\n{}",
+        String::from_utf8_lossy(&strict_locked.stderr)
+    );
+
+    // Legacy --strict-exact must still reject any version promotion.
+    let strict_exact = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "--strict-exact"],
+    );
+    assert!(!strict_exact.status.success());
+    assert!(
+        String::from_utf8_lossy(&strict_exact.stderr).contains("exact version mismatch"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&strict_exact.stderr)
+    );
+
+    // Breaking split: lib-a@0.3.0 -> lib-b@0.2.1, root -> lib-b@0.3.0 must be rejected by --strict.
+    fs::write(
+        &deps_path,
+        "{} (:version |1.0.0) (:calcit-version |0.32.1)\n  :dependencies $ {}\n    |org/lib-a |0.3.0\n    |org/lib-b |0.3.0\n",
+    )
+    .expect("write breaking deps.cirru");
+    let breaking = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "--strict"],
+    );
+    assert!(!breaking.status.success());
+    assert!(
+        String::from_utf8_lossy(&breaking.stderr).contains("incompatible SemVer split"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&breaking.stderr)
+    );
+}
+
+#[test]
+fn tag_tampering_is_detected_and_recoverable_with_upgrade_lock_or_package() {
+    let dir = TestDir::new("tag-tampering");
+    let remotes_dir = dir.path().join("remotes");
+    let work_dir = dir.path().join("work");
+    let modules_dir = dir.path().join("modules");
+    let project_dir = dir.path().join("project");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+
+    create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-b",
+        &[("0.2.1", "{} (:version |0.2.1) (:dependencies $ {})\n")],
+    );
+
+    let deps_path = project_dir.join("deps.cirru");
+    let deps_content = "{} (:version |1.0.0) (:calcit-version |0.32.1)\n  :dependencies $ {}\n    |org/lib-b |0.2.1\n";
+    fs::write(&deps_path, deps_content).expect("write deps.cirru");
+
+    let initial = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1"],
+    );
+    assert!(initial.status.success());
+
+    // Simulate tag re-pointing on the remote AND a fresh cache (e.g., new CI runner).
+    let work_repo = work_dir.join("org-lib-b-work");
+    fs::write(work_repo.join("tampered.txt"), "retagged\n").expect("write tampered file");
+    assert!(run_git(&work_repo, &["add", "."]).status.success());
+    assert!(
+        run_git(&work_repo, &["commit", "-m", "retagged commit"])
+            .status
+            .success()
+    );
+    let new_sha = String::from_utf8(run_git(&work_repo, &["rev-parse", "HEAD"]).stdout)
+        .expect("UTF-8 sha")
+        .trim()
+        .to_owned();
+    assert!(
+        run_git(&work_repo, &["tag", "-f", "0.2.1"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&work_repo, &["push", "origin", "-f", "refs/tags/0.2.1"])
+            .status
+            .success()
+    );
+
+    let fresh_modules_dir = dir.path().join("fresh/modules");
+    let tampered_install = run_caps_with_remotes(
+        &project_dir,
+        &fresh_modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "--ci"],
+    );
+    assert!(!tampered_install.status.success());
+    let stderr = String::from_utf8_lossy(&tampered_install.stderr);
+    assert!(
+        stderr.contains("lockfile integrity mismatch"),
+        "expected integrity mismatch error, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("caps upgrade org/lib-b") && stderr.contains("caps upgrade --lock"),
+        "expected remediation commands in stderr, got:\n{stderr}"
+    );
+
+    // Recover via `caps upgrade --lock` without modifying deps.cirru.
+    let refresh_lock = run_caps_with_remotes(
+        &project_dir,
+        &fresh_modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "upgrade", "--lock"],
+    );
+    assert!(
+        refresh_lock.status.success(),
+        "upgrade --lock failed:\n{}",
+        String::from_utf8_lossy(&refresh_lock.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&deps_path).expect("re-read deps.cirru"),
+        deps_content,
+        "upgrade --lock must not modify deps.cirru"
+    );
+    let updated_lock = fs::read_to_string(project_dir.join("caps.lock.cirru"))
+        .expect("read updated caps.lock.cirru");
+    assert!(updated_lock.contains(&new_sha));
+
+    // Also verify recovery via `caps upgrade <pkg>` when a tag is re-pointed again.
+    fs::write(work_repo.join("tampered2.txt"), "retagged-2\n").expect("write tampered2 file");
+    assert!(run_git(&work_repo, &["add", "."]).status.success());
+    assert!(
+        run_git(&work_repo, &["commit", "-m", "retagged commit 2"])
+            .status
+            .success()
+    );
+    let newer_sha = String::from_utf8(run_git(&work_repo, &["rev-parse", "HEAD"]).stdout)
+        .expect("UTF-8 sha")
+        .trim()
+        .to_owned();
+    assert!(
+        run_git(&work_repo, &["tag", "-f", "0.2.1"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&work_repo, &["push", "origin", "-f", "refs/tags/0.2.1"])
+            .status
+            .success()
+    );
+    let third_modules_dir = dir.path().join("third/modules");
+    let refresh_pkg = run_caps_with_remotes(
+        &project_dir,
+        &third_modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "upgrade", "org/lib-b"],
+    );
+    assert!(
+        refresh_pkg.status.success(),
+        "upgrade org/lib-b failed:\n{}",
+        String::from_utf8_lossy(&refresh_pkg.stderr)
+    );
+    let updated_lock_2 = fs::read_to_string(project_dir.join("caps.lock.cirru"))
+        .expect("read updated caps.lock.cirru");
+    assert!(updated_lock_2.contains(&newer_sha));
+}
+
+#[test]
+fn upgrade_all_updates_direct_dev_calcit_version_and_lockfile_in_one_command() {
+    let dir = TestDir::new("upgrade-all-full");
+    let remotes_dir = dir.path().join("remotes");
+    let work_dir = dir.path().join("work");
+    let modules_dir = dir.path().join("modules");
+    let project_dir = dir.path().join("project");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+
+    let lib_commits = create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-a",
+        &[
+            ("0.3.0", "{} (:version |0.3.0) (:dependencies $ {})\n"),
+            ("0.3.1", "{} (:version |0.3.1) (:dependencies $ {})\n"),
+        ],
+    );
+    let dev_commits = create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "dev-tool",
+        &[
+            ("0.1.0", "{} (:version |0.1.0) (:dependencies $ {})\n"),
+            ("0.1.2", "{} (:version |0.1.2) (:dependencies $ {})\n"),
+        ],
+    );
+
+    let deps_path = project_dir.join("deps.cirru");
+    fs::write(
+        &deps_path,
+        "{} (:version |1.0.0) (:calcit-version |0.32.0)\n  :dependencies $ {} (|org/lib-a |0.3.0)\n  :dev-dependencies $ {} (|org/dev-tool |0.1.0)\n",
+    )
+    .expect("write deps.cirru");
+
+    // Reject conflicting --all --lock combination.
+    let conflict = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "upgrade", "--all", "--lock"],
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("cannot combine --all and --lock"));
+
+    let upgrade = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "upgrade", "--all"],
+    );
+    assert!(
+        upgrade.status.success(),
+        "upgrade --all failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&upgrade.stdout),
+        String::from_utf8_lossy(&upgrade.stderr)
+    );
+
+    let deps_after = fs::read_to_string(&deps_path).expect("read deps.cirru");
+    assert!(deps_after.contains(":calcit-version |0.32.1"));
+    assert!(deps_after.contains("|org/lib-a |0.3.1"));
+    assert!(deps_after.contains("|org/dev-tool |0.1.2"));
+
+    let lock_after =
+        fs::read_to_string(project_dir.join("caps.lock.cirru")).expect("read caps.lock.cirru");
+    assert!(lock_after.contains(&lib_commits["0.3.1"]));
+    assert!(lock_after.contains(&dev_commits["0.1.2"]));
+
+    // Resulting lockfile must immediately pass `caps --strict --locked`.
+    let locked_verify = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &[
+            "--calcit-version",
+            "0.32.1",
+            "--strict",
+            "--locked",
+            "verify",
+        ],
+    );
+    assert!(
+        locked_verify.status.success(),
+        "locked verify after upgrade --all failed:\n{}",
+        String::from_utf8_lossy(&locked_verify.stderr)
+    );
+}
+
+#[test]
+fn offline_locked_install_succeeds_when_transitive_dep_promotes_lower_root_ref() {
+    let dir = TestDir::new("offline-promoted-root");
+    let remotes_dir = dir.path().join("remotes");
+    let work_dir = dir.path().join("work");
+    let modules_dir = dir.path().join("modules");
+    let project_dir = dir.path().join("project");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+
+    create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-b",
+        &[
+            ("0.2.1", "{} (:version |0.2.1) (:dependencies $ {})\n"),
+            ("0.2.2", "{} (:version |0.2.2) (:dependencies $ {})\n"),
+        ],
+    );
+    create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-a",
+        &[(
+            "0.3.0",
+            "{} (:version |0.3.0) (:dependencies $ {} (|org/lib-b |0.2.2))\n",
+        )],
+    );
+
+    // Root requests 0.2.1 while lib-a promotes lib-b to 0.2.2.
+    fs::write(
+        project_dir.join("deps.cirru"),
+        "{} (:version |1.0.0) (:calcit-version |0.32.1)\n  :dependencies $ {}\n    |org/lib-a |0.3.0\n    |org/lib-b |0.2.1\n",
+    )
+    .expect("write deps.cirru");
+
+    let initial = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "--strict"],
+    );
+    assert!(
+        initial.status.success(),
+        "initial install failed:\n{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+
+    // Now run completely offline with remotes unreachable; initial pass must seed
+    // the locked 0.2.2 selection and avoid fetching unpromoted 0.2.1.
+    let unreachable_remotes = dir.path().join("unreachable-remotes");
+    let offline = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &unreachable_remotes,
+        &["--calcit-version", "0.32.1", "--strict", "--locked"],
+    );
+    assert!(
+        offline.status.success(),
+        "offline promoted-root locked install failed:\n{}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+}

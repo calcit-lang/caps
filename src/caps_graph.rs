@@ -1,4 +1,5 @@
 use crate::git::GitRepo;
+use crate::lockfile::{LOCKFILE_NAME, LockedModule, Lockfile};
 use crate::{PackageDeps, call_build_script, module_folder};
 use cirru_edn::{Edn, EdnMapView};
 use colored::Colorize;
@@ -99,6 +100,33 @@ pub struct ResolvedGraph {
     pub modules: BTreeMap<String, ResolvedModule>,
     pub requests: BTreeMap<String, BTreeSet<DependencyRequest>>,
     pub warnings: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrictMode {
+    #[default]
+    Off,
+    SemVer,
+    Exact,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LockRefreshMode {
+    #[default]
+    Respect,
+    RefreshAll,
+    RefreshPackages(BTreeSet<String>),
+}
+
+impl LockRefreshMode {
+    fn should_refresh(&self, repository: &str) -> bool {
+        match self {
+            Self::Respect => false,
+            Self::RefreshAll => true,
+            Self::RefreshPackages(packages) => packages.contains(repository),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -107,7 +135,9 @@ pub struct GraphOptions {
     pub modules_dir: PathBuf,
     pub calcit_version: String,
     pub ci: bool,
-    pub strict: bool,
+    pub strict_mode: StrictMode,
+    pub locked: bool,
+    pub refresh_lock: LockRefreshMode,
     pub build_native: bool,
     pub local_overrides: BTreeMap<String, PathBuf>,
 }
@@ -404,16 +434,37 @@ pub fn resolve_graph(
     root_deps: &PackageDeps,
     options: &GraphOptions,
 ) -> Result<ResolvedGraph, String> {
+    let lockfile_path = options.project_root.join(LOCKFILE_NAME);
+    let existing_lockfile = Lockfile::read(&lockfile_path)?;
+    if options.locked && existing_lockfile.is_none() {
+        return Err(format!(
+            "{LOCKFILE_NAME} is required with --locked (not found at {}); run `caps` locally and commit {LOCKFILE_NAME}",
+            lockfile_path.display()
+        ));
+    }
+
     let root = sorted_root_dependencies(root_deps)?;
     validate_module_folders(root.keys())?;
-    let mut selections = BTreeMap::<String, String>::new();
+    let mut selections = initial_locked_selections(&root, existing_lockfile.as_ref(), options);
     let mut stable_result = None;
     let mut cache = BTreeMap::<(String, String), ResolvedModule>::new();
 
     for _ in 0..256 {
-        let pass = resolve_pass(&root, &selections, options, &mut cache)?;
+        let pass = resolve_pass(
+            &root,
+            &selections,
+            options,
+            existing_lockfile.as_ref(),
+            &mut cache,
+        )?;
         if pass.selections == selections {
-            let final_pass = resolve_pass(&root, &pass.selections, options, &mut cache)?;
+            let final_pass = resolve_pass(
+                &root,
+                &pass.selections,
+                options,
+                existing_lockfile.as_ref(),
+                &mut cache,
+            )?;
             stable_result = Some(final_pass);
             break;
         }
@@ -433,18 +484,38 @@ pub fn resolve_graph(
     }
     validate_module_folders(modules.keys())?;
 
-    if options.build_native {
-        for module in modules.values_mut() {
-            module.link_target = prepare_native_realization(module, options)?;
-        }
-    }
-
-    let warnings = collect_warnings(&root, &pass.requests, &modules);
-    if options.strict && !warnings.is_empty() {
+    let (warnings, notes) = collect_diagnostics(
+        &root,
+        &pass.requests,
+        &modules,
+        options.strict_mode,
+        existing_lockfile.as_ref(),
+    );
+    if options.strict_mode != StrictMode::Off && !warnings.is_empty() {
         return Err(format!(
             "strict dependency resolution rejected warnings:\n{}",
             warnings.join("\n")
         ));
+    }
+
+    if options.locked {
+        let existing = existing_lockfile
+            .as_ref()
+            .expect("locked mode requires existing lockfile");
+        let computed = Lockfile::from_modules(&modules)?;
+        if *existing != computed {
+            let diffs = existing.diff_summary(&computed);
+            return Err(format!(
+                "{LOCKFILE_NAME} is out of date with deps.cirru (--locked forbids implicit lockfile updates):\n{}\nRun `caps` or `caps upgrade --lock` locally and commit {LOCKFILE_NAME}",
+                diffs.join("\n")
+            ));
+        }
+    }
+
+    if options.build_native {
+        for module in modules.values_mut() {
+            module.link_target = prepare_native_realization(module, options)?;
+        }
     }
 
     Ok(ResolvedGraph {
@@ -452,7 +523,59 @@ pub fn resolve_graph(
         modules,
         requests: pass.requests,
         warnings,
+        notes,
     })
+}
+
+/// Seeds the initial resolution pass with reachable locked selections so that
+/// SemVer-promoted transitive modules (where root requests a lower version than
+/// the committed lockfile) hit the offline cache fast-path on pass 0 without
+/// attempting a redundant `git ls-remote` for the unpromoted root ref.
+fn initial_locked_selections(
+    root: &BTreeMap<String, String>,
+    existing_lockfile: Option<&Lockfile>,
+    options: &GraphOptions,
+) -> BTreeMap<String, String> {
+    let Some(lockfile) = existing_lockfile else {
+        return BTreeMap::new();
+    };
+    let mut seeded = BTreeMap::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = BTreeSet::new();
+    for repo in root.keys() {
+        if visited.insert(repo.clone()) {
+            queue.push_back(repo.clone());
+        }
+    }
+    while let Some(repo) = queue.pop_front() {
+        if options.local_overrides.contains_key(&repo) || options.refresh_lock.should_refresh(&repo)
+        {
+            continue;
+        }
+        let Some(locked) = lockfile.modules.get(&repo) else {
+            continue;
+        };
+        let use_locked = match root.get(&repo) {
+            None => true,
+            Some(root_ref) if root_ref == &locked.reference => true,
+            Some(root_ref) => match (
+                parse_tag_version(root_ref),
+                parse_tag_version(&locked.reference),
+            ) {
+                (Some(root_ver), Some(locked_ver)) => locked_ver >= root_ver,
+                _ => false,
+            },
+        };
+        if use_locked {
+            seeded.insert(repo.clone(), locked.reference.clone());
+            for dep in locked.dependencies.keys() {
+                if visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+    seeded
 }
 
 struct ResolvePass {
@@ -465,6 +588,7 @@ fn resolve_pass(
     root: &BTreeMap<String, String>,
     previous: &BTreeMap<String, String>,
     options: &GraphOptions,
+    existing_lockfile: Option<&Lockfile>,
     cache: &mut BTreeMap<(String, String), ResolvedModule>,
 ) -> Result<ResolvePass, String> {
     let mut requests = BTreeMap::<String, BTreeSet<DependencyRequest>>::new();
@@ -504,13 +628,17 @@ fn resolve_pass(
                 let repository = repository.clone();
                 let selected = selected.clone();
                 let options = options.clone();
+                let locked_module = existing_lockfile
+                    .and_then(|lockfile| lockfile.modules.get(&repository))
+                    .cloned();
                 thread::spawn(move || {
-                    let result =
-                        if let Some(candidate_path) = options.local_overrides.get(&repository) {
-                            materialize_local_candidate(&repository, &selected, candidate_path)
-                        } else {
-                            materialize_module(&repository, &selected, &options)
-                        };
+                    let result = if let Some(candidate_path) =
+                        options.local_overrides.get(&repository)
+                    {
+                        materialize_local_candidate(&repository, &selected, candidate_path)
+                    } else {
+                        materialize_module(&repository, &selected, &options, locked_module.as_ref())
+                    };
                     (repository, selected, result)
                 })
             })
@@ -664,11 +792,45 @@ fn materialize_module(
     repository: &str,
     reference: &str,
     options: &GraphOptions,
+    locked_module: Option<&LockedModule>,
 ) -> Result<ResolvedModule, String> {
     let (owner, repo) = repository
         .split_once('/')
         .ok_or_else(|| format!("invalid repository {repository}"))?;
-    let temp_root = module_cache_root(&options.modules_dir).join("tmp");
+    let cache_root = module_cache_root(&options.modules_dir);
+
+    let active_lock = locked_module.filter(|entry| {
+        entry.reference == reference && !options.refresh_lock.should_refresh(repository)
+    });
+
+    // Offline cache fast-path: if caps.lock.cirru pins this reference to an immutable commit
+    // that is already materialized in module-caches, reuse it without `git ls-remote`.
+    if let Some(locked) = active_lock {
+        let locked_source = cache_root
+            .join("git")
+            .join(owner)
+            .join(repo)
+            .join(&locked.commit)
+            .join("source");
+        let _lock = CacheMetadataLock::acquire(&cache_root)?;
+        if locked_source.exists() {
+            validate_store_source(repository, &locked_source, &locked.commit)?;
+            ensure_store_metadata_unlocked(&locked_source, repository, reference, &locked.commit)?;
+            let dependencies = read_module_dependencies(&locked_source)?;
+            return Ok(ResolvedModule {
+                repository: repository.to_string(),
+                reference: reference.to_string(),
+                commit: locked.commit.clone(),
+                kind: locked.ref_kind.clone(),
+                link_target: locked_source.clone(),
+                source: locked_source,
+                dependencies,
+                local_candidate: None,
+            });
+        }
+    }
+
+    let temp_root = cache_root.join("tmp");
     fs::create_dir_all(&temp_root)
         .map_err(|e| format!("failed to create {}: {e}", temp_root.display()))?;
     let identity = hex::encode(Md5::digest(format!("{repository}\n{reference}").as_bytes()));
@@ -685,23 +847,35 @@ fn materialize_module(
 
     eprintln!("resolving {repository}@{reference}");
     let remote = resolve_remote_ref(repository, reference, options.ci)?;
-    let cache_root = module_cache_root(&options.modules_dir);
+    let remote_commit = remote.commit.to_ascii_lowercase();
+
+    // Anti-tampering integrity check: reject if remote ref points to a different commit
+    // than pinned in caps.lock.cirru.
+    if let Some(locked) = active_lock
+        && (remote_commit != locked.commit || remote.kind != locked.ref_kind)
+    {
+        return Err(format!(
+            "lockfile integrity mismatch for {repository}@{reference}: {LOCKFILE_NAME} pins commit {} ({:?}), but remote resolved commit {remote_commit} ({:?}); remote ref may have been re-tagged or moved. To intentionally refresh, run `caps upgrade {repository}` or `caps upgrade --lock`",
+            locked.commit, locked.ref_kind, remote.kind
+        ));
+    }
+
     let source = cache_root
         .join("git")
         .join(owner)
         .join(repo)
-        .join(&remote.commit)
+        .join(&remote_commit)
         .join("source");
     {
         let _lock = CacheMetadataLock::acquire(&cache_root)?;
         if source.exists() {
-            validate_store_source(repository, &source, &remote.commit)?;
-            ensure_store_metadata_unlocked(&source, repository, reference, &remote.commit)?;
+            validate_store_source(repository, &source, &remote_commit)?;
+            ensure_store_metadata_unlocked(&source, repository, reference, &remote_commit)?;
             let dependencies = read_module_dependencies(&source)?;
             return Ok(ResolvedModule {
                 repository: repository.to_string(),
                 reference: reference.to_string(),
-                commit: remote.commit,
+                commit: remote_commit,
                 kind: remote.kind,
                 link_target: source.clone(),
                 source,
@@ -719,11 +893,10 @@ fn materialize_module(
     let temp_repo = GitRepo {
         dir: temp_path.clone(),
     };
-    let commit = temp_repo.head_commit()?;
-    if commit != remote.commit {
+    let commit = temp_repo.head_commit()?.to_ascii_lowercase();
+    if commit != remote_commit {
         return Err(format!(
-            "remote ref changed while cloning {repository}@{reference}: resolved {} but cloned {commit}; retry the command",
-            remote.commit
+            "remote ref changed while cloning {repository}@{reference}: resolved {remote_commit} but cloned {commit}; retry the command"
         ));
     }
     {
@@ -878,7 +1051,7 @@ fn resolve_remote_ref(repository: &str, reference: &str, ci: bool) -> Result<Rem
     }
 }
 
-fn is_full_commit_hash(reference: &str) -> bool {
+pub(crate) fn is_full_commit_hash(reference: &str) -> bool {
     matches!(reference.len(), 40 | 64) && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -975,12 +1148,39 @@ fn validate_module_folders<'a>(
     Ok(())
 }
 
-fn collect_warnings(
+/// Standard SemVer compatibility check:
+/// - `>= 1.0.0`: compatible within the same major version (`selected >= requested`)
+/// - `0.y.z` (`y > 0`): compatible within the same `0.y` minor series (`selected >= requested`)
+/// - `0.0.z`: exact match required by default
+pub(crate) fn is_semver_compatible(requested: &Version, selected: &Version) -> bool {
+    if selected < requested {
+        return false;
+    }
+    if selected == requested {
+        return true;
+    }
+    // Do not treat a prerelease of a newer version as compatible with a stable request.
+    if requested.pre.is_empty() && !selected.pre.is_empty() {
+        return false;
+    }
+    if requested.major >= 1 {
+        selected.major == requested.major
+    } else if requested.minor > 0 {
+        selected.major == 0 && selected.minor == requested.minor
+    } else {
+        false
+    }
+}
+
+fn collect_diagnostics(
     root: &BTreeMap<String, String>,
     requests: &BTreeMap<String, BTreeSet<DependencyRequest>>,
     modules: &BTreeMap<String, ResolvedModule>,
-) -> Vec<String> {
+    strict_mode: StrictMode,
+    existing_lockfile: Option<&Lockfile>,
+) -> (Vec<String>, Vec<String>) {
     let mut warnings = vec![];
+    let mut notes = vec![];
     for (repository, module) in modules {
         match module.kind {
             RefKind::Branch => warnings.push(format!(
@@ -1018,20 +1218,6 @@ fn collect_warnings(
                     .as_ref()
                     .map(|candidate| candidate.declared_reference.as_str())
                     .unwrap_or(module.reference.as_str());
-                let reason = if root.get(repository).map(String::as_str) == Some(selected_ref)
-                    && distinct
-                        .iter()
-                        .any(|value| parse_tag_version(value).is_none())
-                {
-                    "root override"
-                } else if distinct
-                    .iter()
-                    .any(|value| parse_tag_version(value).is_none())
-                {
-                    "published SemVer preferred over mutable ref"
-                } else {
-                    "highest requested SemVer"
-                };
                 let sources = module_requests
                     .iter()
                     .map(|request| {
@@ -1043,13 +1229,76 @@ fn collect_warnings(
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
+
+                let parsed_selected = parse_tag_version(selected_ref);
+                let parsed_all = distinct
+                    .iter()
+                    .map(|value| parse_tag_version(value))
+                    .collect::<Option<Vec<_>>>();
+
+                if strict_mode != StrictMode::Exact
+                    && module.kind == RefKind::Tag
+                    && let (Some(selected_ver), Some(requested_vers)) =
+                        (parsed_selected, parsed_all)
+                {
+                    if requested_vers
+                        .iter()
+                        .all(|requested| is_semver_compatible(requested, &selected_ver))
+                    {
+                        notes.push(format!(
+                            "note: resolved {repository}@{selected_ref} (SemVer-compatible promotion); requested {sources}"
+                        ));
+                        continue;
+                    }
+                    let all_zero_zero = selected_ver.major == 0
+                        && selected_ver.minor == 0
+                        && requested_vers
+                            .iter()
+                            .all(|requested| requested.major == 0 && requested.minor == 0);
+                    if all_zero_zero {
+                        let approved_by_root =
+                            root.get(repository).map(String::as_str) == Some(selected_ref);
+                        let approved_by_lockfile = existing_lockfile
+                            .and_then(|lf| lf.modules.get(repository))
+                            .is_some_and(|entry| entry.reference == selected_ref);
+                        if approved_by_root || approved_by_lockfile {
+                            let authority = match (approved_by_root, approved_by_lockfile) {
+                                (true, true) => "root deps.cirru and caps.lock.cirru",
+                                (true, false) => "root deps.cirru",
+                                (false, true) => "caps.lock.cirru",
+                                (false, false) => unreachable!(),
+                            };
+                            notes.push(format!(
+                                "note: resolved {repository}@{selected_ref} (0.0.z promotion approved by {authority}); requested {sources}"
+                            ));
+                            continue;
+                        }
+                    }
+                }
+
+                let reason = if root.get(repository).map(String::as_str) == Some(selected_ref)
+                    && distinct
+                        .iter()
+                        .any(|value| parse_tag_version(value).is_none())
+                {
+                    "root override"
+                } else if distinct
+                    .iter()
+                    .any(|value| parse_tag_version(value).is_none())
+                {
+                    "published SemVer preferred over mutable ref"
+                } else if strict_mode == StrictMode::Exact {
+                    "exact version mismatch"
+                } else {
+                    "incompatible SemVer split"
+                };
                 warnings.push(format!(
                     "warning: selected {repository}@{selected_ref} ({reason}); requested {sources}"
                 ));
             }
         }
     }
-    warnings
+    (warnings, notes)
 }
 
 pub fn install_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Result<(), String> {
@@ -2144,6 +2393,9 @@ fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
 }
 
 pub fn print_warnings(graph: &ResolvedGraph) {
+    for note in &graph.notes {
+        eprintln!("{}", note.dimmed());
+    }
     for warning in &graph.warnings {
         eprintln!("{}", warning.yellow());
     }
@@ -2546,13 +2798,16 @@ mod tests {
             modules: Default::default(),
             requests: Default::default(),
             warnings: vec![],
+            notes: vec![],
         };
         let options = GraphOptions {
             project_root: project_root.clone(),
             modules_dir: root.join("modules"),
             calcit_version: "0.13.72".to_string(),
             ci: false,
-            strict: false,
+            strict_mode: super::StrictMode::Off,
+            locked: false,
+            refresh_lock: super::LockRefreshMode::Respect,
             build_native: false,
             local_overrides: Default::default(),
         };
@@ -2658,6 +2913,7 @@ mod tests {
             ]),
             requests: BTreeMap::new(),
             warnings: Vec::new(),
+            notes: Vec::new(),
         };
 
         // `mod-js` is incompatible with `wasm` and `wasi/realtime`, while `mod-wasm` and legacy pass.
@@ -2682,6 +2938,7 @@ mod tests {
             )]),
             requests: BTreeMap::new(),
             warnings: Vec::new(),
+            notes: Vec::new(),
         };
         let err = verify_module_targets(&empty_graph, "wasm").unwrap_err();
         assert!(err.contains("cannot be empty"), "unexpected error: {err}");
@@ -2770,13 +3027,16 @@ mod tests {
             )]),
             requests: BTreeMap::new(),
             warnings: vec!["warning: local candidate override for org/demo".to_owned()],
+            notes: vec![],
         };
         let candidate_options = GraphOptions {
             project_root: project_root.clone(),
             modules_dir: modules_dir.clone(),
             calcit_version: "0.30.1".to_owned(),
             ci: false,
-            strict: false,
+            strict_mode: super::StrictMode::Off,
+            locked: false,
+            refresh_lock: super::LockRefreshMode::Respect,
             build_native: false,
             local_overrides: BTreeMap::from([("org/demo".to_owned(), candidate_path.clone())]),
         };
@@ -2809,13 +3069,16 @@ mod tests {
             )]),
             requests: BTreeMap::new(),
             warnings: vec![],
+            notes: vec![],
         };
         let published_options = GraphOptions {
             project_root: project_root.clone(),
             modules_dir,
             calcit_version: "0.30.1".to_owned(),
             ci: false,
-            strict: false,
+            strict_mode: super::StrictMode::Off,
+            locked: false,
+            refresh_lock: super::LockRefreshMode::Respect,
             build_native: false,
             local_overrides: BTreeMap::new(),
         };
@@ -2840,5 +3103,138 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn semver_compatibility_rules_match_standard_semver() {
+        use super::is_semver_compatible;
+        use semver::Version;
+
+        let v = |s: &str| Version::parse(s).unwrap();
+
+        // >= 1.0.0: same major compatible when selected >= requested
+        assert!(is_semver_compatible(&v("1.0.0"), &v("1.0.0")));
+        assert!(is_semver_compatible(&v("1.2.3"), &v("1.5.0")));
+        assert!(!is_semver_compatible(&v("1.5.0"), &v("1.2.3")));
+        assert!(!is_semver_compatible(&v("1.2.3"), &v("2.0.0")));
+        assert!(!is_semver_compatible(&v("1.2.0"), &v("1.3.0-alpha.1")));
+
+        // 0.y.z (y > 0): same 0.y compatible when selected >= requested
+        assert!(is_semver_compatible(&v("0.2.1"), &v("0.2.2")));
+        assert!(is_semver_compatible(&v("0.2.47"), &v("0.2.48")));
+        assert!(!is_semver_compatible(&v("0.2.2"), &v("0.2.1")));
+        assert!(!is_semver_compatible(&v("0.2.1"), &v("0.3.0")));
+        assert!(!is_semver_compatible(&v("0.2.1"), &v("1.0.0")));
+
+        // 0.0.z: exact match required by default
+        assert!(is_semver_compatible(&v("0.0.5"), &v("0.0.5")));
+        assert!(!is_semver_compatible(&v("0.0.1"), &v("0.0.2")));
+    }
+
+    #[test]
+    fn collect_diagnostics_handles_semver_strict_vs_strict_exact_and_zero_zero_approval() {
+        use super::{StrictMode, collect_diagnostics};
+        use crate::lockfile::{LOCKFILE_SCHEMA_VERSION, LockedModule, Lockfile};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let make_mod = |repo: &str, reference: &str| ResolvedModule {
+            repository: repo.to_owned(),
+            reference: reference.to_owned(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            kind: RefKind::Tag,
+            source: PathBuf::from("/tmp/source"),
+            link_target: PathBuf::from("/tmp/source"),
+            dependencies: BTreeMap::new(),
+            local_candidate: None,
+        };
+
+        // 1. Compatible 0.2.x patch promotion: allowed in SemVer strict, rejected in Exact strict.
+        let root = BTreeMap::from([("org/b".to_owned(), "0.2.2".to_owned())]);
+        let modules = BTreeMap::from([("org/b".to_owned(), make_mod("org/b", "0.2.2"))]);
+        let requests = BTreeMap::from([(
+            "org/b".to_owned(),
+            BTreeSet::from([
+                request("0.2.1", Some("org/a@0.3.0")),
+                request("0.2.2", None),
+            ]),
+        )]);
+        let (warnings, notes) =
+            collect_diagnostics(&root, &requests, &modules, StrictMode::SemVer, None);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("SemVer-compatible promotion"));
+
+        let (exact_warnings, exact_notes) =
+            collect_diagnostics(&root, &requests, &modules, StrictMode::Exact, None);
+        assert_eq!(exact_warnings.len(), 1);
+        assert!(exact_warnings[0].contains("exact version mismatch"));
+        assert!(exact_notes.is_empty());
+
+        // 2. Breaking 0.2.1 vs 0.3.0 split: rejected even in SemVer strict.
+        let root_breaking = BTreeMap::from([("org/b".to_owned(), "0.3.0".to_owned())]);
+        let modules_breaking = BTreeMap::from([("org/b".to_owned(), make_mod("org/b", "0.3.0"))]);
+        let requests_breaking = BTreeMap::from([(
+            "org/b".to_owned(),
+            BTreeSet::from([
+                request("0.2.1", Some("org/a@0.3.0")),
+                request("0.3.0", None),
+            ]),
+        )]);
+        let (breaking_warnings, _) = collect_diagnostics(
+            &root_breaking,
+            &requests_breaking,
+            &modules_breaking,
+            StrictMode::SemVer,
+            None,
+        );
+        assert_eq!(breaking_warnings.len(), 1);
+        assert!(breaking_warnings[0].contains("incompatible SemVer split"));
+
+        // 3. 0.0.z split: rejected without approval, allowed with root or lockfile approval.
+        let empty_root = BTreeMap::new();
+        let modules_zz = BTreeMap::from([("org/c".to_owned(), make_mod("org/c", "0.0.2"))]);
+        let requests_zz = BTreeMap::from([(
+            "org/c".to_owned(),
+            BTreeSet::from([
+                request("0.0.1", Some("org/a@0.1.0")),
+                request("0.0.2", Some("org/b@0.1.0")),
+            ]),
+        )]);
+        let (unapproved_warnings, _) = collect_diagnostics(
+            &empty_root,
+            &requests_zz,
+            &modules_zz,
+            StrictMode::SemVer,
+            None,
+        );
+        assert_eq!(unapproved_warnings.len(), 1);
+
+        let lockfile = Lockfile {
+            schema_version: LOCKFILE_SCHEMA_VERSION.to_owned(),
+            modules: BTreeMap::from([(
+                "org/c".to_owned(),
+                LockedModule {
+                    repository: "org/c".to_owned(),
+                    reference: "0.0.2".to_owned(),
+                    ref_kind: RefKind::Tag,
+                    commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                    dependencies: BTreeMap::new(),
+                },
+            )]),
+        };
+        let (approved_warnings, approved_notes) = collect_diagnostics(
+            &empty_root,
+            &requests_zz,
+            &modules_zz,
+            StrictMode::SemVer,
+            Some(&lockfile),
+        );
+        assert!(
+            approved_warnings.is_empty(),
+            "unexpected warnings: {approved_warnings:?}"
+        );
+        assert_eq!(approved_notes.len(), 1);
+        assert!(approved_notes[0].contains("0.0.z promotion approved by caps.lock.cirru"));
     }
 }

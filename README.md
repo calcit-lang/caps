@@ -34,7 +34,10 @@ caps --override Respo/respo-ui.calcit=../respo-ui.calcit
 caps --override Respo/respo-ui.calcit=../respo-ui.calcit tree
 caps --override Respo/respo-ui.calcit=../respo-ui.calcit verify --toolchain
 caps reset
+caps --strict --locked
+caps --strict-exact
 caps upgrade --all
+caps upgrade --lock
 ```
 
 多仓库升级可复用现有 `tree` 命令生成离线、只读的依赖顺序计划。默认输出 Cirru EDN；
@@ -87,6 +90,24 @@ caps reset
   `--strict` 与未传 `--override` 的 `status`/`verify` 默认拒绝本地候选视图；`add`、
   `remove`、`outdated`、`upgrade`、`version`、`download`、`clean` 与 `tree --workspace`
   均拒绝 `--override`。
+
+### 锁文件（`caps.lock.cirru`）、SemVer `--strict` 与一键升级
+
+- **渐进兼容锁文件（Schema v1）**：常规安装（非 `--override` 且非 `--locked`）会在
+  `deps.cirru` 同级生成或幂等更新确定性字典序的 `caps.lock.cirru`，记录每个模块的
+  `:repository`、`:reference`、`:ref-kind`、不可变 40 位 `:commit` SHA 与递归
+  `:dependencies`。无锁文件的存量项目保持零报错兼容。
+- **防篡改与离线缓存加速**：存在 `caps.lock.cirru` 时，若本地 `~/.config/calcit/module-caches/`
+  已命中锁定的不可变 `<commit>`，直接复用本地缓存而跳过冗余 `git ls-remote`；若本地未命中，
+  拉取远端时会核对 commit SHA，拦截 tag 被静默重打并提示 `caps upgrade <pkg>` 或
+  `caps upgrade --lock`。CI 可使用 `--locked` 强制要求锁文件存在且与 `deps.cirru` 完全一致。
+- **SemVer 兼容的 `--strict` 裁决**：`--strict` 允许满足标准 SemVer 兼容性的传递版本提升
+  （`>=1.0.0` 同 major、`0.y.z (y > 0)` 同 `0.y`，以及在根 `deps.cirru` 或 `caps.lock.cirru`
+  中显式裁决的 `0.0.z`），同时仍拒绝跨破坏性版本分叉、branch 引用与本地候选。需要零版本提升
+  检查时可使用 `--strict-exact`。
+- **一键全量升级**：`caps upgrade --all` 并发升级全部 `:dependencies` / `:dev-dependencies`、
+  同步 `:calcit-version` 与 `@calcit/procs`，并刷新 `caps.lock.cirru` 与 `.calcit/modules/`；
+  `caps upgrade --lock` 在不修改 `deps.cirru` 的前提下刷新传递依赖与 `caps.lock.cirru`。
 
 ## Compatibility and releases / 兼容与发布
 
