@@ -445,7 +445,7 @@ pub fn resolve_graph(
 
     let root = sorted_root_dependencies(root_deps)?;
     validate_module_folders(root.keys())?;
-    let mut selections = BTreeMap::<String, String>::new();
+    let mut selections = initial_locked_selections(&root, existing_lockfile.as_ref(), options);
     let mut stable_result = None;
     let mut cache = BTreeMap::<(String, String), ResolvedModule>::new();
 
@@ -484,12 +484,6 @@ pub fn resolve_graph(
     }
     validate_module_folders(modules.keys())?;
 
-    if options.build_native {
-        for module in modules.values_mut() {
-            module.link_target = prepare_native_realization(module, options)?;
-        }
-    }
-
     let (warnings, notes) = collect_diagnostics(
         &root,
         &pass.requests,
@@ -504,19 +498,11 @@ pub fn resolve_graph(
         ));
     }
 
-    let graph = ResolvedGraph {
-        root,
-        modules,
-        requests: pass.requests,
-        warnings,
-        notes,
-    };
-
     if options.locked {
         let existing = existing_lockfile
             .as_ref()
             .expect("locked mode requires existing lockfile");
-        let computed = Lockfile::from_graph(&graph)?;
+        let computed = Lockfile::from_modules(&modules)?;
         if *existing != computed {
             let diffs = existing.diff_summary(&computed);
             return Err(format!(
@@ -526,7 +512,70 @@ pub fn resolve_graph(
         }
     }
 
-    Ok(graph)
+    if options.build_native {
+        for module in modules.values_mut() {
+            module.link_target = prepare_native_realization(module, options)?;
+        }
+    }
+
+    Ok(ResolvedGraph {
+        root,
+        modules,
+        requests: pass.requests,
+        warnings,
+        notes,
+    })
+}
+
+/// Seeds the initial resolution pass with reachable locked selections so that
+/// SemVer-promoted transitive modules (where root requests a lower version than
+/// the committed lockfile) hit the offline cache fast-path on pass 0 without
+/// attempting a redundant `git ls-remote` for the unpromoted root ref.
+fn initial_locked_selections(
+    root: &BTreeMap<String, String>,
+    existing_lockfile: Option<&Lockfile>,
+    options: &GraphOptions,
+) -> BTreeMap<String, String> {
+    let Some(lockfile) = existing_lockfile else {
+        return BTreeMap::new();
+    };
+    let mut seeded = BTreeMap::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = BTreeSet::new();
+    for repo in root.keys() {
+        if visited.insert(repo.clone()) {
+            queue.push_back(repo.clone());
+        }
+    }
+    while let Some(repo) = queue.pop_front() {
+        if options.local_overrides.contains_key(&repo) || options.refresh_lock.should_refresh(&repo)
+        {
+            continue;
+        }
+        let Some(locked) = lockfile.modules.get(&repo) else {
+            continue;
+        };
+        let use_locked = match root.get(&repo) {
+            None => true,
+            Some(root_ref) if root_ref == &locked.reference => true,
+            Some(root_ref) => match (
+                parse_tag_version(root_ref),
+                parse_tag_version(&locked.reference),
+            ) {
+                (Some(root_ver), Some(locked_ver)) => locked_ver >= root_ver,
+                _ => false,
+            },
+        };
+        if use_locked {
+            seeded.insert(repo.clone(), locked.reference.clone());
+            for dep in locked.dependencies.keys() {
+                if visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+    seeded
 }
 
 struct ResolvePass {

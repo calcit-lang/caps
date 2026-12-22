@@ -1,4 +1,4 @@
-use crate::caps_graph::{RefKind, ResolvedGraph, is_full_commit_hash};
+use crate::caps_graph::{RefKind, ResolvedGraph, ResolvedModule, is_full_commit_hash};
 use crate::validated_module_parts;
 use cirru_edn::{Edn, EdnMapView};
 use std::collections::BTreeMap;
@@ -25,8 +25,12 @@ pub struct Lockfile {
 
 impl Lockfile {
     pub fn from_graph(graph: &ResolvedGraph) -> Result<Self, String> {
+        Self::from_modules(&graph.modules)
+    }
+
+    pub fn from_modules(resolved: &BTreeMap<String, ResolvedModule>) -> Result<Self, String> {
         let mut modules = BTreeMap::new();
-        for (repository, module) in &graph.modules {
+        for (repository, module) in resolved {
             if module.kind == RefKind::LocalCandidate || module.local_candidate.is_some() {
                 return Err(format!(
                     "cannot record local candidate override for {repository} in {LOCKFILE_NAME}"

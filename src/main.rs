@@ -1452,12 +1452,17 @@ fn upgrade_packages(
     };
 
     let project_root = project_root_from_input(deps_file)?;
+    let effective_calcit_version = if calcit_version_needs_update {
+        calcit_version
+    } else {
+        deps.calcit_version.as_deref().unwrap_or(calcit_version)
+    };
     let procs_needs_sync = if opts.all {
         let package_json = project_root.join("package.json");
         if package_json.exists() {
             calcit_version_needs_update
                 || read_procs_manifest_spec(&package_json)?
-                    .is_some_and(|spec| spec != calcit_version)
+                    .is_some_and(|spec| spec != effective_calcit_version)
         } else {
             false
         }
@@ -1483,7 +1488,7 @@ fn upgrade_packages(
         updated = true;
     }
     if procs_needs_sync {
-        sync_calcit_procs_package(&project_root, calcit_version)?;
+        sync_calcit_procs_package(&project_root, effective_calcit_version)?;
         updated = true;
     }
     if !updated {

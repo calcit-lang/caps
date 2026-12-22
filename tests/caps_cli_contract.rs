@@ -1823,3 +1823,68 @@ fn upgrade_all_updates_direct_dev_calcit_version_and_lockfile_in_one_command() {
         String::from_utf8_lossy(&locked_verify.stderr)
     );
 }
+
+#[test]
+fn offline_locked_install_succeeds_when_transitive_dep_promotes_lower_root_ref() {
+    let dir = TestDir::new("offline-promoted-root");
+    let remotes_dir = dir.path().join("remotes");
+    let work_dir = dir.path().join("work");
+    let modules_dir = dir.path().join("modules");
+    let project_dir = dir.path().join("project");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+
+    create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-b",
+        &[
+            ("0.2.1", "{} (:version |0.2.1) (:dependencies $ {})\n"),
+            ("0.2.2", "{} (:version |0.2.2) (:dependencies $ {})\n"),
+        ],
+    );
+    create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-a",
+        &[(
+            "0.3.0",
+            "{} (:version |0.3.0) (:dependencies $ {} (|org/lib-b |0.2.2))\n",
+        )],
+    );
+
+    // Root requests 0.2.1 while lib-a promotes lib-b to 0.2.2.
+    fs::write(
+        project_dir.join("deps.cirru"),
+        "{} (:version |1.0.0) (:calcit-version |0.32.1)\n  :dependencies $ {}\n    |org/lib-a |0.3.0\n    |org/lib-b |0.2.1\n",
+    )
+    .expect("write deps.cirru");
+
+    let initial = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1", "--strict"],
+    );
+    assert!(
+        initial.status.success(),
+        "initial install failed:\n{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+
+    // Now run completely offline with remotes unreachable; initial pass must seed
+    // the locked 0.2.2 selection and avoid fetching unpromoted 0.2.1.
+    let unreachable_remotes = dir.path().join("unreachable-remotes");
+    let offline = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &unreachable_remotes,
+        &["--calcit-version", "0.32.1", "--strict", "--locked"],
+    );
+    assert!(
+        offline.status.success(),
+        "offline promoted-root locked install failed:\n{}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+}
