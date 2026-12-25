@@ -1888,3 +1888,94 @@ fn offline_locked_install_succeeds_when_transitive_dep_promotes_lower_root_ref()
         String::from_utf8_lossy(&offline.stderr)
     );
 }
+
+#[test]
+fn verify_validates_wasi_components_header_and_sha256() {
+    use sha2::{Digest as _, Sha256};
+
+    let dir = TestDir::new("wasi-components-verify");
+    let project_dir = dir.path().join("project");
+    let modules_dir = dir.path().join("modules");
+    fs::create_dir_all(project_dir.join("components")).expect("create components dir");
+    fs::create_dir_all(project_dir.join("wit")).expect("create wit dir");
+
+    let valid_bytes = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x00, 0x00];
+    let valid_sha = hex::encode(Sha256::digest(valid_bytes));
+    let wasm_path = project_dir.join("components/calcit-markdown.wasm");
+    fs::write(&wasm_path, valid_bytes).expect("write valid component");
+
+    let deps_path = project_dir.join("deps.cirru");
+    fs::write(
+        &deps_path,
+        format!(
+            r#"{{}} (:version |0.1.0)
+  :calcit-version |>=0.79.0
+  :dependencies $ {{}}
+  :wasi-components $ {{}}
+    |calcit:markdown/render@0.1.0 $ {{}}
+      :wit |wit/
+      :component |components/calcit-markdown.wasm
+      :sha256 |{valid_sha}
+      :capabilities $ #{{}} :pure
+"#
+        ),
+    )
+    .expect("write deps.cirru");
+
+    let ok = run_caps(
+        &[
+            deps_path.to_str().expect("utf8 deps path"),
+            "--calcit-version",
+            "0.79.0",
+            "verify",
+        ],
+        &modules_dir,
+    );
+    assert!(
+        ok.status.success(),
+        "expected valid WASI component to verify cleanly:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Replace with core WebAssembly module header
+    let core_bytes = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
+    fs::write(&wasm_path, core_bytes).expect("write core module");
+    let core_err = run_caps(
+        &[
+            deps_path.to_str().expect("utf8 deps path"),
+            "--calcit-version",
+            "0.79.0",
+            "verify",
+        ],
+        &modules_dir,
+    );
+    assert!(!core_err.status.success());
+    let stderr = String::from_utf8_lossy(&core_err.stderr);
+    assert!(
+        stderr.contains("raw core .wasm modules are not valid WASI Components"),
+        "expected core module rejection in stderr, got: {stderr}"
+    );
+
+    // Replace with valid component header but mismatched SHA-256
+    let altered_bytes = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0xde, 0xad];
+    let altered_sha = hex::encode(Sha256::digest(altered_bytes));
+    fs::write(&wasm_path, altered_bytes).expect("write altered component");
+    let sha_err = run_caps(
+        &[
+            deps_path.to_str().expect("utf8 deps path"),
+            "--calcit-version",
+            "0.79.0",
+            "verify",
+        ],
+        &modules_dir,
+    );
+    assert!(!sha_err.status.success());
+    let stderr = String::from_utf8_lossy(&sha_err.stderr);
+    assert!(
+        stderr.contains("SHA-256 mismatch")
+            && stderr.contains(&valid_sha)
+            && stderr.contains(&altered_sha),
+        "expected SHA-256 mismatch with expected/actual hex digests in stderr, got: {stderr}"
+    );
+}

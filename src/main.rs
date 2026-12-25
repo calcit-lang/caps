@@ -27,12 +27,21 @@ use std::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WasiComponentSpec {
+    pub(crate) component: String,
+    pub(crate) wit: Option<String>,
+    pub(crate) sha256: Option<String>,
+    pub(crate) capabilities: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PackageDeps {
     version: Option<String>,
     calcit_version: Option<String>,
     dependencies: HashMap<Arc<str>, Arc<str>>,
     dev_dependencies: HashMap<Arc<str>, Arc<str>>,
     npm_dependencies: BTreeMap<String, String>,
+    wasi_components: BTreeMap<String, WasiComponentSpec>,
 }
 
 impl TryFrom<Edn> for PackageDeps {
@@ -43,6 +52,7 @@ impl TryFrom<Edn> for PackageDeps {
         let dependencies = parse_dependency_group(&deps_info, "dependencies")?;
         let dev_dependencies = parse_dependency_group(&deps_info, "dev-dependencies")?;
         let npm_dependencies = parse_npm_dependencies(&deps_info)?;
+        let wasi_components = parse_wasi_components(&deps_info)?;
         let expected_version: Option<String> = match deps_info.get_or_nil("calcit-version") {
             Edn::Str(s) => Some((*s).to_owned()),
             Edn::Nil => None,
@@ -63,6 +73,7 @@ impl TryFrom<Edn> for PackageDeps {
             dependencies,
             dev_dependencies,
             npm_dependencies,
+            wasi_components,
         })
     }
 }
@@ -158,6 +169,187 @@ fn parse_npm_dependencies(
     Ok(npm_dependencies)
 }
 
+fn is_valid_wit_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn is_valid_wit_interface_id(id: &str) -> bool {
+    let Some((namespace, rest)) = id.split_once(':') else {
+        return false;
+    };
+    if rest.contains(':') {
+        return false;
+    }
+    let Some((package, iface_and_ver)) = rest.split_once('/') else {
+        return false;
+    };
+    if iface_and_ver.contains('/') {
+        return false;
+    }
+    let (iface, version) = match iface_and_ver.split_once('@') {
+        Some((iface, ver)) => {
+            if ver.contains('@') || Version::parse(ver).is_err() {
+                return false;
+            }
+            (iface, Some(ver))
+        }
+        None => (iface_and_ver, None),
+    };
+    let _ = version;
+    is_valid_wit_segment(namespace) && is_valid_wit_segment(package) && is_valid_wit_segment(iface)
+}
+
+fn validate_safe_relative_path(raw: &str, field: &str, iface: &str) -> Result<String, String> {
+    if raw.trim().is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err(format!(
+            "invalid :wasi-components '{iface}' {field} path '{raw}': must be a non-empty relative path"
+        ));
+    }
+    if raw.starts_with('/') || raw.as_bytes().get(1) == Some(&b':') {
+        return Err(format!(
+            "invalid :wasi-components '{iface}' {field} path '{raw}': absolute paths are not allowed"
+        ));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(format!(
+            "invalid :wasi-components '{iface}' {field} path '{raw}': absolute paths are not allowed"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                return Err(format!(
+                    "invalid :wasi-components '{iface}' {field} path '{raw}': parent traversal ('..') is not allowed"
+                ));
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(format!(
+                    "invalid :wasi-components '{iface}' {field} path '{raw}': absolute paths are not allowed"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "invalid :wasi-components '{iface}' {field} path '{raw}': must reference a relative file or directory"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn parse_wasi_components(
+    deps_info: &cirru_edn::EdnMapView,
+) -> Result<BTreeMap<String, WasiComponentSpec>, String> {
+    #[allow(clippy::mutable_key_type)]
+    let dict = match deps_info.get_or_nil("wasi-components") {
+        Edn::Nil => return Ok(BTreeMap::new()),
+        value => value.view_map()?.0,
+    };
+    let mut components = BTreeMap::new();
+    for (key, value) in &dict {
+        let Edn::Str(iface) = key else {
+            return Err(format!(
+                "invalid :wasi-components key {key}: expected WIT interface identifier string"
+            ));
+        };
+        if !is_valid_wit_interface_id(iface) {
+            return Err(format!(
+                "invalid :wasi-components interface identifier '{iface}': expected '<ns>:<pkg>/<iface>' with optional '@<semver>'"
+            ));
+        }
+        let spec_map = value.view_map().map_err(|error| {
+            format!("invalid :wasi-components entry for '{iface}': expected map ({error})")
+        })?;
+        let component = match spec_map.get_or_nil("component") {
+            Edn::Str(path) => validate_safe_relative_path(&path, ":component", iface)?,
+            Edn::Nil => {
+                return Err(format!(
+                    "invalid :wasi-components entry for '{iface}': missing required :component path"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "invalid :wasi-components entry for '{iface}': :component must be a relative path string, got {other}"
+                ));
+            }
+        };
+        let wit = match spec_map.get_or_nil("wit") {
+            Edn::Nil => None,
+            Edn::Str(path) => Some(validate_safe_relative_path(&path, ":wit", iface)?),
+            other => {
+                return Err(format!(
+                    "invalid :wasi-components entry for '{iface}': :wit must be a relative path string, got {other}"
+                ));
+            }
+        };
+        let sha256 = match spec_map.get_or_nil("sha256") {
+            Edn::Nil => None,
+            Edn::Str(digest) => {
+                if !is_valid_sha256_hex(&digest) {
+                    return Err(format!(
+                        "invalid :wasi-components entry for '{iface}': :sha256 must be a 64-character hex string, got '{digest}'"
+                    ));
+                }
+                Some(digest.to_ascii_lowercase())
+            }
+            other => {
+                return Err(format!(
+                    "invalid :wasi-components entry for '{iface}': :sha256 must be a 64-character hex string, got {other}"
+                ));
+            }
+        };
+        let capabilities = match spec_map.get_or_nil("capabilities") {
+            Edn::Nil => BTreeSet::new(),
+            Edn::Set(set) => {
+                let mut caps = BTreeSet::new();
+                for item in &set.0 {
+                    match item {
+                        Edn::Tag(tag) if !tag.ref_str().is_empty() => {
+                            caps.insert(tag.ref_str().to_owned());
+                        }
+                        other => {
+                            return Err(format!(
+                                "invalid :wasi-components entry for '{iface}': :capabilities must contain tags, got {other}"
+                            ));
+                        }
+                    }
+                }
+                caps
+            }
+            other => {
+                return Err(format!(
+                    "invalid :wasi-components entry for '{iface}': :capabilities must be a set of tags, got {other}"
+                ));
+            }
+        };
+        components.insert(
+            iface.to_string(),
+            WasiComponentSpec {
+                component,
+                wit,
+                sha256,
+                capabilities,
+            },
+        );
+    }
+    Ok(components)
+}
+
 pub fn main() -> Result<(), String> {
     // parse deps.cirru
 
@@ -235,6 +427,7 @@ pub fn main() -> Result<(), String> {
                 dependencies: dict,
                 dev_dependencies: Default::default(),
                 npm_dependencies: Default::default(),
+                wasi_components: Default::default(),
             },
             cli_args,
             false,
@@ -424,6 +617,16 @@ pub fn main() -> Result<(), String> {
                     issues += verify_module_targets(&graph, required)?;
                 }
                 issues += verify_npm_dependencies(&deps, &graph, &options.project_root)?;
+                if let Err(wasi_err) = verify_wasi_components(&deps, &graph, &options.project_root)
+                {
+                    if issues == 0 {
+                        return Err(wasi_err);
+                    }
+                    for line in wasi_err.lines() {
+                        println!("{}", format!("! {line}").red());
+                        issues += 1;
+                    }
+                }
                 if issues > 0 {
                     return Err(format!("{issues} module verification issue(s) found"));
                 }
@@ -1961,6 +2164,7 @@ mod tests {
             dependencies: HashMap::new(),
             dev_dependencies: HashMap::new(),
             npm_dependencies: Default::default(),
+            wasi_components: Default::default(),
         };
 
         let graph = install_graph_options(&deps, &options).unwrap();
@@ -2183,6 +2387,75 @@ mod tests {
     }
 
     #[test]
+    fn parses_optional_wasi_components_and_rejects_invalid_entries() {
+        use std::collections::BTreeSet;
+        let legacy = cirru_edn::parse("{} (:calcit-version |0.79.0) (:dependencies $ {})").unwrap();
+        let legacy_deps: PackageDeps = legacy.try_into().unwrap();
+        assert!(legacy_deps.wasi_components.is_empty());
+
+        let valid_full = cirru_edn::parse(
+            r#"{} (:calcit-version |>=0.79.0)
+  :version |0.1.0
+  :dependencies $ {}
+  :wasi-components $ {}
+    |calcit:markdown/render@0.1.0 $ {}
+      :wit |wit/
+      :component |components/calcit-markdown.wasm
+      :sha256 |E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855
+      :capabilities $ #{} :pure
+    |calcit:text/format $ {}
+      :component |components/format.wasm
+"#,
+        )
+        .unwrap();
+        let deps: PackageDeps = valid_full.try_into().unwrap();
+        assert_eq!(deps.wasi_components.len(), 2);
+        let md = deps
+            .wasi_components
+            .get("calcit:markdown/render@0.1.0")
+            .unwrap();
+        assert_eq!(md.wit.as_deref(), Some("wit/"));
+        assert_eq!(md.component, "components/calcit-markdown.wasm");
+        assert_eq!(
+            md.sha256.as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        assert_eq!(md.capabilities, BTreeSet::from(["pure".to_string()]));
+
+        let fmt_spec = deps.wasi_components.get("calcit:text/format").unwrap();
+        assert_eq!(fmt_spec.wit, None);
+        assert_eq!(fmt_spec.sha256, None);
+        assert!(fmt_spec.capabilities.is_empty());
+
+        for invalid_case in [
+            // Missing required :component
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|calcit:markdown/render@0.1.0 $ {} (:wit |wit/)))",
+            // Invalid WIT interface IDs
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|invalid-id $ {} (:component |a.wasm)))",
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|calcit:markdown/render@not-semver $ {} (:component |a.wasm)))",
+            // Path traversal and absolute paths in :component
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|calcit:markdown/render@0.1.0 $ {} (:component |../escape.wasm)))",
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|calcit:markdown/render@0.1.0 $ {} (:component |components/../escape.wasm)))",
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|calcit:markdown/render@0.1.0 $ {} (:component |/abs/path.wasm)))",
+            // Path traversal and absolute paths in :wit
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|calcit:markdown/render@0.1.0 $ {} (:component |a.wasm) (:wit |../wit)))",
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|calcit:markdown/render@0.1.0 $ {} (:component |a.wasm) (:wit |/etc/wit)))",
+            // Invalid :sha256
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|calcit:markdown/render@0.1.0 $ {} (:component |a.wasm) (:sha256 |abcd)))",
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|calcit:markdown/render@0.1.0 $ {} (:component |a.wasm) (:sha256 |zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz)))",
+            // Invalid :capabilities
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|calcit:markdown/render@0.1.0 $ {} (:component |a.wasm) (:capabilities $ [] :pure)))",
+            "{} (:dependencies $ {}) (:wasi-components $ {} (|calcit:markdown/render@0.1.0 $ {} (:component |a.wasm) (:capabilities $ #{} |pure)))",
+        ] {
+            let parsed = cirru_edn::parse(invalid_case).unwrap();
+            assert!(
+                PackageDeps::try_from(parsed).is_err(),
+                "expected invalid :wasi-components to fail: {invalid_case}"
+            );
+        }
+    }
+
+    #[test]
     fn sync_calcit_procs_skips_when_package_json_omits_procs() {
         let root = std::env::temp_dir().join(format!(
             "calcit-caps-skip-procs-sync-{}",
@@ -2390,6 +2663,7 @@ mod tests {
             dependencies: Default::default(),
             dev_dependencies: HashMap::from([(Arc::from("calcit-lang/test"), Arc::from("main"))]),
             npm_dependencies: Default::default(),
+            wasi_components: Default::default(),
         };
         super::write_deps_file(path.to_str().unwrap(), &deps).unwrap();
         let parsed = cirru_edn::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -2475,6 +2749,7 @@ mod tests {
             dependencies: Default::default(),
             dev_dependencies: Default::default(),
             npm_dependencies: Default::default(),
+            wasi_components: Default::default(),
         };
         super::write_deps_file(path.to_str().unwrap(), &deps).unwrap();
 

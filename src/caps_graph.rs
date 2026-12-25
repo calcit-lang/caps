@@ -1,12 +1,14 @@
 use crate::git::GitRepo;
 use crate::lockfile::{LOCKFILE_NAME, LockedModule, Lockfile};
-use crate::{PackageDeps, call_build_script, module_folder};
+use crate::{PackageDeps, WasiComponentSpec, call_build_script, module_folder};
 use cirru_edn::{Edn, EdnMapView};
 use colored::Colorize;
 use md5::{Digest, Md5};
 use semver::{Comparator, Op, Version, VersionReq};
+use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -17,6 +19,8 @@ const MAX_PARALLEL_RESOLVES: usize = 6;
 const MODULE_CACHE_DIR: &str = "module-caches";
 const PROJECT_VIEW_REGISTRY_DIR: &str = "projects";
 const VERSION_STORE_METADATA: &str = "metadata.txt";
+const WASM_COMPONENT_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+const WASM_CORE_MODULE_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DependencyRequest {
@@ -525,6 +529,7 @@ pub fn resolve_graph(
         notes,
     };
     check_npm_dependency_conflicts(root_deps, &graph)?;
+    check_wasi_component_conflicts(root_deps, &graph)?;
     Ok(graph)
 }
 
@@ -1133,6 +1138,187 @@ fn read_module_npm_dependencies(source: &Path) -> Result<BTreeMap<String, String
         .try_into()
         .map_err(|e| format!("invalid {}: {e}", deps_path.display()))?;
     Ok(deps.npm_dependencies)
+}
+
+fn read_module_wasi_components(
+    source: &Path,
+) -> Result<BTreeMap<String, WasiComponentSpec>, String> {
+    let deps_path = source.join("deps.cirru");
+    if !deps_path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let content = fs::read_to_string(&deps_path)
+        .map_err(|e| format!("failed to read {}: {e}", deps_path.display()))?;
+    let parsed = cirru_edn::parse(&content)
+        .map_err(|e| format!("failed to parse {}: {e}", deps_path.display()))?;
+    let deps: PackageDeps = parsed
+        .try_into()
+        .map_err(|e| format!("invalid {}: {e}", deps_path.display()))?;
+    Ok(deps.wasi_components)
+}
+
+pub fn check_wasi_component_conflicts(
+    root_deps: &PackageDeps,
+    graph: &ResolvedGraph,
+) -> Result<(), String> {
+    let mut providers = BTreeMap::<String, Vec<String>>::new();
+    for iface in root_deps.wasi_components.keys() {
+        providers
+            .entry(iface.clone())
+            .or_default()
+            .push("root".to_string());
+    }
+    for module in graph.modules.values() {
+        let components = read_module_wasi_components(&module.source)?;
+        for iface in components.keys() {
+            providers
+                .entry(iface.clone())
+                .or_default()
+                .push(module.repository.clone());
+        }
+    }
+    let mut conflicts = Vec::new();
+    for (iface, sources) in providers {
+        if sources.len() > 1 {
+            conflicts.push(format!(
+                "conflicting :wasi-components provider for '{iface}': declared by {}",
+                sources.join(" and ")
+            ));
+        }
+    }
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(conflicts.join("\n"))
+    }
+}
+
+fn verify_wasi_component_entry(
+    provider: &str,
+    base_dir: &Path,
+    iface: &str,
+    spec: &WasiComponentSpec,
+) -> Result<(), String> {
+    if let Some(wit) = &spec.wit {
+        let wit_path = base_dir.join(wit);
+        if !wit_path.exists() {
+            return Err(format!(
+                "{provider} :wasi-components '{iface}' :wit path does not exist: {}",
+                wit_path.display()
+            ));
+        }
+    }
+
+    let component_path = base_dir.join(&spec.component);
+    if !component_path.exists() {
+        return Err(format!(
+            "{provider} :wasi-components '{iface}' :component file does not exist: {}",
+            component_path.display()
+        ));
+    }
+    if !component_path.is_file() {
+        return Err(format!(
+            "{provider} :wasi-components '{iface}' :component path is not a file: {}",
+            component_path.display()
+        ));
+    }
+
+    let mut file = fs::File::open(&component_path).map_err(|error| {
+        format!(
+            "failed to open {provider} :wasi-components '{iface}' component {}: {error}",
+            component_path.display()
+        )
+    })?;
+    let mut header = [0u8; 8];
+    let mut header_len = 0usize;
+    let mut hasher = spec.sha256.as_ref().map(|_| Sha256::new());
+    let mut buf = [0u8; 8192];
+    loop {
+        let read = file.read(&mut buf).map_err(|error| {
+            format!(
+                "failed to read {provider} :wasi-components '{iface}' component {}: {error}",
+                component_path.display()
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        if header_len < 8 {
+            let take = (8 - header_len).min(read);
+            header[header_len..header_len + take].copy_from_slice(&buf[..take]);
+            header_len += take;
+        }
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(&buf[..read]);
+        }
+    }
+
+    if header_len < 8 {
+        return Err(format!(
+            "{provider} :wasi-components '{iface}' component {} is too short ({header_len} byte(s)) to be a valid WebAssembly Component",
+            component_path.display()
+        ));
+    }
+    if header == WASM_CORE_MODULE_HEADER {
+        return Err(format!(
+            "{provider} :wasi-components '{iface}' component {} starts with a WebAssembly core module header; raw core .wasm modules are not valid WASI Components",
+            component_path.display()
+        ));
+    }
+    if header != WASM_COMPONENT_HEADER {
+        return Err(format!(
+            "{provider} :wasi-components '{iface}' component {} does not start with a valid WebAssembly Component header (expected {}, got {})",
+            component_path.display(),
+            hex::encode(WASM_COMPONENT_HEADER),
+            hex::encode(header)
+        ));
+    }
+
+    if let (Some(expected_sha), Some(hasher)) = (&spec.sha256, hasher) {
+        let actual_sha = hex::encode(hasher.finalize());
+        let expected_lower = expected_sha.to_ascii_lowercase();
+        if actual_sha != expected_lower {
+            return Err(format!(
+                "{provider} :wasi-components '{iface}' component {} SHA-256 mismatch: expected {expected_lower}, got {actual_sha}",
+                component_path.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Strictly read-only verification that every `:wasi-components` entry across the root
+/// `deps.cirru` and resolved modules has no cross-module interface provider conflict,
+/// exists on disk, carries the WebAssembly Component binary header, and matches any
+/// declared `:sha256` digest.
+pub fn verify_wasi_components(
+    root_deps: &PackageDeps,
+    graph: &ResolvedGraph,
+    project_root: &Path,
+) -> Result<(), String> {
+    check_wasi_component_conflicts(root_deps, graph)?;
+    let mut errors = Vec::new();
+    for (iface, spec) in &root_deps.wasi_components {
+        if let Err(error) = verify_wasi_component_entry("root", project_root, iface, spec) {
+            errors.push(error);
+        }
+    }
+    for module in graph.modules.values() {
+        let components = read_module_wasi_components(&module.source)?;
+        for (iface, spec) in &components {
+            if let Err(error) =
+                verify_wasi_component_entry(&module.repository, &module.source, iface, spec)
+            {
+                errors.push(error);
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
 }
 
 type NpmRequirementMap = BTreeMap<String, Vec<(String, String)>>;
@@ -2897,6 +3083,7 @@ mod tests {
             dependencies: HashMap::from([(Arc::from("org/runtime"), Arc::from("1.0.0"))]),
             dev_dependencies: HashMap::from([(Arc::from("org/test"), Arc::from("main"))]),
             npm_dependencies: Default::default(),
+            wasi_components: Default::default(),
         };
         let root = sorted_root_dependencies(&deps).unwrap();
         assert_eq!(root.get("org/runtime").map(String::as_str), Some("1.0.0"));
@@ -2931,6 +3118,7 @@ mod tests {
             dependencies: HashMap::from([(Arc::from("org/shared"), Arc::from("1.0.0"))]),
             dev_dependencies: HashMap::from([(Arc::from("org/shared"), Arc::from("main"))]),
             npm_dependencies: Default::default(),
+            wasi_components: Default::default(),
         };
         assert!(sorted_root_dependencies(&deps).is_err());
     }
@@ -3090,6 +3278,7 @@ mod tests {
             dependencies: Default::default(),
             dev_dependencies: Default::default(),
             npm_dependencies: BTreeMap::new(),
+            wasi_components: BTreeMap::new(),
         };
 
         // Compatible requirements across modules pass conflict check
@@ -3140,6 +3329,166 @@ mod tests {
         assert!(err.contains("marked"), "unexpected error: {err}");
         assert!(err.contains("org/mod-a"), "unexpected error: {err}");
         assert!(err.contains("org/mod-b"), "unexpected error: {err}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wasi_components_verification_and_conflict_detection() {
+        use super::{
+            WASM_COMPONENT_HEADER, WASM_CORE_MODULE_HEADER, check_wasi_component_conflicts,
+            verify_wasi_components,
+        };
+        use crate::WasiComponentSpec;
+        use sha2::{Digest as _, Sha256};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let root = std::env::temp_dir().join(format!(
+            "calcit-caps-wasi-components-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let project_root = root.join("project");
+        let mod_a = root.join("mod-a");
+        let mod_b = root.join("mod-b");
+        fs::create_dir_all(project_root.join("components")).unwrap();
+        fs::create_dir_all(project_root.join("wit")).unwrap();
+        fs::create_dir_all(mod_a.join("components")).unwrap();
+        fs::create_dir_all(mod_a.join("wit")).unwrap();
+        fs::create_dir_all(mod_b.join("components")).unwrap();
+
+        let mut valid_component_bytes = WASM_COMPONENT_HEADER.to_vec();
+        valid_component_bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        let valid_sha256 = hex::encode(Sha256::digest(&valid_component_bytes));
+
+        let root_wasm = project_root.join("components/root-helper.wasm");
+        fs::write(&root_wasm, &valid_component_bytes).unwrap();
+        let mod_a_wasm = mod_a.join("components/calcit-markdown.wasm");
+        fs::write(&mod_a_wasm, &valid_component_bytes).unwrap();
+
+        fs::write(
+            mod_a.join("deps.cirru"),
+            format!(
+                r#"{{}} (:dependencies $ {{}})
+  :wasi-components $ {{}}
+    |calcit:markdown/render@0.1.0 $ {{}}
+      :wit |wit/
+      :component |components/calcit-markdown.wasm
+      :sha256 |{}
+      :capabilities $ #{{}} :pure
+"#,
+                valid_sha256.to_ascii_uppercase()
+            ),
+        )
+        .unwrap();
+        fs::write(mod_b.join("deps.cirru"), "{} (:dependencies $ {})\n").unwrap();
+
+        let make_mod = |repo: &str, dir: PathBuf| ResolvedModule {
+            repository: repo.to_string(),
+            reference: "0.1.0".to_string(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            kind: RefKind::Tag,
+            source: dir.clone(),
+            link_target: dir,
+            dependencies: BTreeMap::new(),
+            local_candidate: None,
+        };
+        let graph = ResolvedGraph {
+            root: BTreeMap::new(),
+            modules: BTreeMap::from([
+                (
+                    "org/mod-a".to_string(),
+                    make_mod("org/mod-a", mod_a.clone()),
+                ),
+                (
+                    "org/mod-b".to_string(),
+                    make_mod("org/mod-b", mod_b.clone()),
+                ),
+            ]),
+            requests: BTreeMap::new(),
+            warnings: vec![],
+            notes: vec![],
+        };
+        let root_deps = PackageDeps {
+            version: None,
+            calcit_version: None,
+            dependencies: Default::default(),
+            dev_dependencies: Default::default(),
+            npm_dependencies: BTreeMap::new(),
+            wasi_components: BTreeMap::from([(
+                "calcit:root/helper@0.1.0".to_string(),
+                WasiComponentSpec {
+                    component: "components/root-helper.wasm".to_string(),
+                    wit: Some("wit/".to_string()),
+                    sha256: Some(valid_sha256.clone()),
+                    capabilities: BTreeSet::from(["pure".to_string()]),
+                },
+            )]),
+        };
+
+        // Valid root + module components pass conflict check and verification
+        assert!(check_wasi_component_conflicts(&root_deps, &graph).is_ok());
+        assert!(verify_wasi_components(&root_deps, &graph, &project_root).is_ok());
+
+        // Core WebAssembly module header is explicitly rejected
+        let mut core_module_bytes = WASM_CORE_MODULE_HEADER.to_vec();
+        core_module_bytes.extend_from_slice(&[0x00, 0x00]);
+        fs::write(&root_wasm, &core_module_bytes).unwrap();
+        let err = verify_wasi_components(&root_deps, &graph, &project_root).unwrap_err();
+        assert!(
+            err.contains("raw core .wasm modules are not valid WASI Components"),
+            "unexpected core module error: {err}"
+        );
+
+        // Non-wasm garbage header is rejected
+        fs::write(&root_wasm, b"not-a-wasm-binary").unwrap();
+        let err = verify_wasi_components(&root_deps, &graph, &project_root).unwrap_err();
+        assert!(
+            err.contains("does not start with a valid WebAssembly Component header"),
+            "unexpected bad header error: {err}"
+        );
+
+        // SHA-256 mismatch reports expected and actual digests
+        let mut altered_component = WASM_COMPONENT_HEADER.to_vec();
+        altered_component.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let actual_sha = hex::encode(Sha256::digest(&altered_component));
+        fs::write(&root_wasm, &altered_component).unwrap();
+        let err = verify_wasi_components(&root_deps, &graph, &project_root).unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+        assert!(err.contains(&valid_sha256), "missing expected sha: {err}");
+        assert!(err.contains(&actual_sha), "missing actual sha: {err}");
+
+        // Restore valid component bytes and test missing :wit path
+        fs::write(&root_wasm, &valid_component_bytes).unwrap();
+        fs::remove_dir_all(project_root.join("wit")).unwrap();
+        let err = verify_wasi_components(&root_deps, &graph, &project_root).unwrap_err();
+        assert!(
+            err.contains(":wit path does not exist"),
+            "unexpected missing wit error: {err}"
+        );
+        fs::create_dir_all(project_root.join("wit")).unwrap();
+
+        // Cross-module interface provider conflict fails naming both modules and interface
+        fs::write(
+            mod_b.join("deps.cirru"),
+            r#"{} (:dependencies $ {})
+  :wasi-components $ {}
+    |calcit:markdown/render@0.1.0 $ {}
+      :component |components/alt-markdown.wasm
+"#,
+        )
+        .unwrap();
+        let err = check_wasi_component_conflicts(&root_deps, &graph).unwrap_err();
+        assert!(
+            err.contains("calcit:markdown/render@0.1.0"),
+            "missing interface in conflict error: {err}"
+        );
+        assert!(err.contains("org/mod-a"), "missing mod-a: {err}");
+        assert!(err.contains("org/mod-b"), "missing mod-b: {err}");
+
+        let verify_err = verify_wasi_components(&root_deps, &graph, &project_root).unwrap_err();
+        assert!(verify_err.contains("org/mod-a") && verify_err.contains("org/mod-b"));
 
         fs::remove_dir_all(root).unwrap();
     }
