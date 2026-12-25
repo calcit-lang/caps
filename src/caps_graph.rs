@@ -4,7 +4,7 @@ use crate::{PackageDeps, call_build_script, module_folder};
 use cirru_edn::{Edn, EdnMapView};
 use colored::Colorize;
 use md5::{Digest, Md5};
-use semver::Version;
+use semver::{Comparator, Op, Version, VersionReq};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Component, Path, PathBuf};
@@ -133,7 +133,6 @@ impl LockRefreshMode {
 pub struct GraphOptions {
     pub project_root: PathBuf,
     pub modules_dir: PathBuf,
-    pub calcit_version: String,
     pub ci: bool,
     pub strict_mode: StrictMode,
     pub locked: bool,
@@ -518,13 +517,15 @@ pub fn resolve_graph(
         }
     }
 
-    Ok(ResolvedGraph {
+    let graph = ResolvedGraph {
         root,
         modules,
         requests: pass.requests,
         warnings,
         notes,
-    })
+    };
+    check_npm_dependency_conflicts(root_deps, &graph)?;
+    Ok(graph)
 }
 
 /// Seeds the initial resolution pass with reachable locked selections so that
@@ -1119,6 +1120,330 @@ fn read_module_dependencies(source: &Path) -> Result<BTreeMap<String, String>, S
     Ok(sorted_dependencies(&deps.dependencies))
 }
 
+fn read_module_npm_dependencies(source: &Path) -> Result<BTreeMap<String, String>, String> {
+    let deps_path = source.join("deps.cirru");
+    if !deps_path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let content = fs::read_to_string(&deps_path)
+        .map_err(|e| format!("failed to read {}: {e}", deps_path.display()))?;
+    let parsed = cirru_edn::parse(&content)
+        .map_err(|e| format!("failed to parse {}: {e}", deps_path.display()))?;
+    let deps: PackageDeps = parsed
+        .try_into()
+        .map_err(|e| format!("invalid {}: {e}", deps_path.display()))?;
+    Ok(deps.npm_dependencies)
+}
+
+type NpmRequirementMap = BTreeMap<String, Vec<(String, String)>>;
+
+fn collect_npm_dependencies(
+    root_deps: &PackageDeps,
+    graph: &ResolvedGraph,
+) -> Result<NpmRequirementMap, String> {
+    let mut collected = NpmRequirementMap::new();
+    for (pkg, req) in &root_deps.npm_dependencies {
+        collected
+            .entry(pkg.clone())
+            .or_default()
+            .push(("root".to_string(), req.clone()));
+    }
+    for module in graph.modules.values() {
+        let npm_deps = read_module_npm_dependencies(&module.source)?;
+        for (pkg, req) in npm_deps {
+            collected
+                .entry(pkg)
+                .or_default()
+                .push((module.repository.clone(), req));
+        }
+    }
+    Ok(collected)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LowerBound {
+    Unbounded,
+    Included((u64, u64, u64)),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpperBound {
+    Unbounded,
+    Included((u64, u64, u64)),
+    Excluded((u64, u64, u64)),
+}
+
+fn comparator_bounds(comp: &Comparator) -> (LowerBound, UpperBound) {
+    let major = comp.major;
+    match comp.op {
+        Op::Wildcard => match (comp.minor, comp.patch) {
+            (None, _) => (
+                LowerBound::Included((major, 0, 0)),
+                UpperBound::Excluded((major.saturating_add(1), 0, 0)),
+            ),
+            (Some(minor), None) => (
+                LowerBound::Included((major, minor, 0)),
+                UpperBound::Excluded((major, minor.saturating_add(1), 0)),
+            ),
+            (Some(minor), Some(patch)) => (
+                LowerBound::Included((major, minor, patch)),
+                UpperBound::Included((major, minor, patch)),
+            ),
+        },
+        Op::Exact => match (comp.minor, comp.patch) {
+            (Some(minor), Some(patch)) => (
+                LowerBound::Included((major, minor, patch)),
+                UpperBound::Included((major, minor, patch)),
+            ),
+            (Some(minor), None) => (
+                LowerBound::Included((major, minor, 0)),
+                UpperBound::Excluded((major, minor.saturating_add(1), 0)),
+            ),
+            (None, _) => (
+                LowerBound::Included((major, 0, 0)),
+                UpperBound::Excluded((major.saturating_add(1), 0, 0)),
+            ),
+        },
+        Op::Greater => match (comp.minor, comp.patch) {
+            (Some(minor), Some(patch)) => (
+                LowerBound::Included((major, minor, patch.saturating_add(1))),
+                UpperBound::Unbounded,
+            ),
+            (Some(minor), None) => (
+                LowerBound::Included((major, minor.saturating_add(1), 0)),
+                UpperBound::Unbounded,
+            ),
+            (None, _) => (
+                LowerBound::Included((major.saturating_add(1), 0, 0)),
+                UpperBound::Unbounded,
+            ),
+        },
+        Op::GreaterEq => (
+            LowerBound::Included((major, comp.minor.unwrap_or(0), comp.patch.unwrap_or(0))),
+            UpperBound::Unbounded,
+        ),
+        Op::Less => (
+            LowerBound::Unbounded,
+            UpperBound::Excluded((major, comp.minor.unwrap_or(0), comp.patch.unwrap_or(0))),
+        ),
+        Op::LessEq => match (comp.minor, comp.patch) {
+            (Some(minor), Some(patch)) => (
+                LowerBound::Unbounded,
+                UpperBound::Included((major, minor, patch)),
+            ),
+            (Some(minor), None) => (
+                LowerBound::Unbounded,
+                UpperBound::Excluded((major, minor.saturating_add(1), 0)),
+            ),
+            (None, _) => (
+                LowerBound::Unbounded,
+                UpperBound::Excluded((major.saturating_add(1), 0, 0)),
+            ),
+        },
+        Op::Tilde => match (comp.minor, comp.patch) {
+            (Some(minor), Some(patch)) => (
+                LowerBound::Included((major, minor, patch)),
+                UpperBound::Excluded((major, minor.saturating_add(1), 0)),
+            ),
+            (Some(minor), None) => (
+                LowerBound::Included((major, minor, 0)),
+                UpperBound::Excluded((major, minor.saturating_add(1), 0)),
+            ),
+            (None, _) => (
+                LowerBound::Included((major, 0, 0)),
+                UpperBound::Excluded((major.saturating_add(1), 0, 0)),
+            ),
+        },
+        Op::Caret => {
+            let lower =
+                LowerBound::Included((major, comp.minor.unwrap_or(0), comp.patch.unwrap_or(0)));
+            let upper = if major > 0 {
+                UpperBound::Excluded((major.saturating_add(1), 0, 0))
+            } else if let Some(minor) = comp.minor {
+                if minor > 0 {
+                    UpperBound::Excluded((0, minor.saturating_add(1), 0))
+                } else if let Some(patch) = comp.patch {
+                    UpperBound::Excluded((0, 0, patch.saturating_add(1)))
+                } else {
+                    UpperBound::Excluded((0, 1, 0))
+                }
+            } else {
+                UpperBound::Excluded((1, 0, 0))
+            };
+            (lower, upper)
+        }
+        _ => (LowerBound::Unbounded, UpperBound::Unbounded),
+    }
+}
+
+fn npm_version_reqs_compatible(reqs: &[VersionReq]) -> bool {
+    let mut lower = LowerBound::Unbounded;
+    let mut upper = UpperBound::Unbounded;
+    for req in reqs {
+        for comp in &req.comparators {
+            let (comp_lower, comp_upper) = comparator_bounds(comp);
+            lower = match (lower, comp_lower) {
+                (LowerBound::Unbounded, b) | (b, LowerBound::Unbounded) => b,
+                (LowerBound::Included(a), LowerBound::Included(b)) => {
+                    LowerBound::Included(a.max(b))
+                }
+            };
+            upper = match (upper, comp_upper) {
+                (UpperBound::Unbounded, b) | (b, UpperBound::Unbounded) => b,
+                (UpperBound::Included(a), UpperBound::Included(b)) => {
+                    UpperBound::Included(a.min(b))
+                }
+                (UpperBound::Excluded(a), UpperBound::Excluded(b)) => {
+                    UpperBound::Excluded(a.min(b))
+                }
+                (UpperBound::Included(a), UpperBound::Excluded(b))
+                | (UpperBound::Excluded(b), UpperBound::Included(a)) => {
+                    if a < b {
+                        UpperBound::Included(a)
+                    } else {
+                        UpperBound::Excluded(b)
+                    }
+                }
+            };
+        }
+    }
+    match (lower, upper) {
+        (LowerBound::Included(l), UpperBound::Included(u)) => l <= u,
+        (LowerBound::Included(l), UpperBound::Excluded(u)) => l < u,
+        _ => true,
+    }
+}
+
+pub fn check_npm_dependency_conflicts(
+    root_deps: &PackageDeps,
+    graph: &ResolvedGraph,
+) -> Result<(), String> {
+    let collected = collect_npm_dependencies(root_deps, graph)?;
+    let mut conflicts = Vec::new();
+    for (pkg, declarations) in &collected {
+        if declarations.len() < 2 {
+            continue;
+        }
+        let parsed = declarations
+            .iter()
+            .map(|(source, req_str)| {
+                VersionReq::parse(req_str).map_err(|error| {
+                    format!(
+                        "invalid :npm-dependencies requirement for '{pkg}' ('{req_str}') in {source}: {error}"
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !npm_version_reqs_compatible(&parsed) {
+            let details = declarations
+                .iter()
+                .map(|(source, req)| format!("{source} requires {req}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conflicts.push(format!(
+                "incompatible :npm-dependencies for '{pkg}': {details}"
+            ));
+        }
+    }
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(conflicts.join("\n"))
+    }
+}
+
+/// Strictly read-only verification that every `:npm-dependencies` entry across the root
+/// `deps.cirru` and resolved modules is mutually compatible and satisfied by the local
+/// `node_modules/<pkg>/package.json` installation.
+pub fn verify_npm_dependencies(
+    root_deps: &PackageDeps,
+    graph: &ResolvedGraph,
+    project_root: &Path,
+) -> Result<usize, String> {
+    check_npm_dependency_conflicts(root_deps, graph)?;
+    let collected = collect_npm_dependencies(root_deps, graph)?;
+    if collected.is_empty() {
+        return Ok(0);
+    }
+
+    let mut issues = 0;
+    let node_modules = project_root.join("node_modules");
+    for (pkg, declarations) in &collected {
+        let pkg_json_path = node_modules.join(pkg).join("package.json");
+        if !pkg_json_path.exists() {
+            let details = declarations
+                .iter()
+                .map(|(source, req)| format!("{source} ({req})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "{}",
+                format!(
+                    "! npm dependency '{pkg}' (required by {details}) is missing from {}",
+                    pkg_json_path.display()
+                )
+                .red()
+            );
+            issues += 1;
+            continue;
+        }
+        let content = fs::read_to_string(&pkg_json_path).map_err(|error| {
+            format!(
+                "failed to read npm package manifest {}: {error}",
+                pkg_json_path.display()
+            )
+        })?;
+        let manifest: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
+            format!(
+                "invalid npm package manifest {}: {error}",
+                pkg_json_path.display()
+            )
+        })?;
+        let Some(version_str) = manifest.get("version").and_then(serde_json::Value::as_str) else {
+            println!(
+                "{}",
+                format!(
+                    "! npm dependency '{pkg}' manifest {} is missing a string \"version\" field",
+                    pkg_json_path.display()
+                )
+                .red()
+            );
+            issues += 1;
+            continue;
+        };
+        let Ok(installed_version) = Version::parse(version_str) else {
+            println!(
+                "{}",
+                format!(
+                    "! npm dependency '{pkg}' in {} has non-SemVer version '{version_str}'",
+                    pkg_json_path.display()
+                )
+                .red()
+            );
+            issues += 1;
+            continue;
+        };
+        for (source, req_str) in declarations {
+            let req = VersionReq::parse(req_str).map_err(|error| {
+                format!(
+                    "invalid :npm-dependencies requirement for '{pkg}' ('{req_str}') in {source}: {error}"
+                )
+            })?;
+            if !req.matches(&installed_version) {
+                println!(
+                    "{}",
+                    format!(
+                        "! npm dependency '{pkg}@{installed_version}' does not satisfy '{req_str}' required by {source}"
+                    )
+                    .red()
+                );
+                issues += 1;
+            }
+        }
+    }
+    Ok(issues)
+}
+
 fn sorted_dependencies(
     deps: &std::collections::HashMap<Arc<str>, Arc<str>>,
 ) -> BTreeMap<String, String> {
@@ -1446,8 +1771,7 @@ pub fn check_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Resu
         }
         let actual = fs::canonicalize(&link)
             .map_err(|e| format!("failed to resolve {}: {e}", link.display()))?;
-        let expected_target =
-            expected_link_target(module, &options.calcit_version, &options.project_root)?;
+        let expected_target = expected_link_target(module, &options.project_root)?;
         if !expected_target.exists() {
             println!(
         "{}",
@@ -1688,8 +2012,7 @@ pub fn verify_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Res
                 issues += 1;
             }
         }
-        let expected_target =
-            expected_link_target(module, &options.calcit_version, &options.project_root)?;
+        let expected_target = expected_link_target(module, &options.project_root)?;
         let link = modules_path.join(module_folder(&module.repository)?);
         if fs::symlink_metadata(&link).is_err() {
             println!("{}", format!("- {} is not linked", module.repository).red());
@@ -1734,7 +2057,7 @@ pub fn verify_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Res
                         .collect::<Vec<_>>()
                 })
             } else {
-                verify_native_receipt(module, &expected_target, &options.calcit_version)
+                verify_native_receipt(module, &expected_target)
             };
             match native_libraries {
                 Err(error) => {
@@ -1986,7 +2309,7 @@ fn prepare_native_realization(
     if !module.source.join("build.sh").exists() {
         return Ok(module.source.clone());
     }
-    let realization = expected_link_target(module, &options.calcit_version, &options.project_root)?;
+    let realization = expected_link_target(module, &options.project_root)?;
     let build_key = realization
         .file_name()
         .and_then(|name| name.to_str())
@@ -1994,7 +2317,7 @@ fn prepare_native_realization(
     let is_local = module.local_candidate.is_some();
     let receipt = realization.join(".calcit-native.cirru");
     if !is_local && receipt.exists() {
-        verify_native_receipt(module, &realization, &options.calcit_version)?;
+        verify_native_receipt(module, &realization)?;
         return Ok(realization);
     }
     let realization_parent = realization
@@ -2041,7 +2364,7 @@ fn prepare_native_realization(
             .map_err(|e| format!("failed to store local native realization: {e}"))?;
         return Ok(realization);
     }
-    write_native_receipt(module, &temp, build_key, &options.calcit_version)?;
+    write_native_receipt(module, &temp, build_key)?;
     if realization.exists() {
         fs::remove_dir_all(&temp)
             .map_err(|e| format!("failed to clean {}: {e}", temp.display()))?;
@@ -2060,17 +2383,13 @@ fn prepare_native_realization(
     Ok(realization)
 }
 
-fn expected_link_target(
-    module: &ResolvedModule,
-    calcit_version: &str,
-    project_root: &Path,
-) -> Result<PathBuf, String> {
+fn expected_link_target(module: &ResolvedModule, project_root: &Path) -> Result<PathBuf, String> {
     if !module.source.join("build.sh").exists() {
         return Ok(module.source.clone());
     }
     let target = rust_target_identity();
     let build_input = format!(
-        "{target}\ncalcit={calcit_version}\nffi-buffer={}\nffi-async={}\nffi-resource={}\ncommit={}",
+        "{target}\nffi-buffer={}\nffi-async={}\nffi-resource={}\ncommit={}",
         calcit_native_ffi::BUFFER_PROTOCOL_VERSION,
         calcit_native_ffi::ASYNC_PROTOCOL_VERSION,
         calcit_native_ffi::RESOURCE_PROTOCOL_VERSION,
@@ -2101,13 +2420,11 @@ fn write_native_receipt(
     module: &ResolvedModule,
     realization: &Path,
     build_key: &str,
-    calcit_version: &str,
 ) -> Result<(), String> {
     let artifacts = collect_native_artifacts(realization)?;
     let mut receipt = EdnMapView::default();
     receipt.insert(Edn::tag("module"), Edn::str(module.repository.as_str()));
     receipt.insert(Edn::tag("commit"), Edn::str(module.commit.as_str()));
-    receipt.insert(Edn::tag("calcit-version"), Edn::str(calcit_version));
     receipt.insert(
         Edn::tag("ffi-buffer"),
         Edn::str(calcit_native_ffi::BUFFER_PROTOCOL_VERSION.to_string()),
@@ -2145,7 +2462,6 @@ fn write_native_receipt(
 fn verify_native_receipt(
     module: &ResolvedModule,
     realization: &Path,
-    calcit_version: &str,
 ) -> Result<Vec<PathBuf>, String> {
     let receipt_path = realization.join(".calcit-native.cirru");
     let content = fs::read_to_string(&receipt_path)
@@ -2163,7 +2479,6 @@ fn verify_native_receipt(
     for (key, expected) in [
         ("module", module.repository.as_str()),
         ("commit", module.commit.as_str()),
-        ("calcit-version", calcit_version),
         ("ffi-buffer", buffer_version.as_str()),
         ("ffi-async", async_version.as_str()),
         ("ffi-resource", resource_version.as_str()),
@@ -2581,6 +2896,7 @@ mod tests {
             calcit_version: None,
             dependencies: HashMap::from([(Arc::from("org/runtime"), Arc::from("1.0.0"))]),
             dev_dependencies: HashMap::from([(Arc::from("org/test"), Arc::from("main"))]),
+            npm_dependencies: Default::default(),
         };
         let root = sorted_root_dependencies(&deps).unwrap();
         assert_eq!(root.get("org/runtime").map(String::as_str), Some("1.0.0"));
@@ -2614,6 +2930,7 @@ mod tests {
             calcit_version: None,
             dependencies: HashMap::from([(Arc::from("org/shared"), Arc::from("1.0.0"))]),
             dev_dependencies: HashMap::from([(Arc::from("org/shared"), Arc::from("main"))]),
+            npm_dependencies: Default::default(),
         };
         assert!(sorted_root_dependencies(&deps).is_err());
     }
@@ -2661,13 +2978,169 @@ mod tests {
             dependencies: Default::default(),
             local_candidate: None,
         };
-        write_native_receipt(&module, &realization, "build-key", "0.13.72").unwrap();
+        write_native_receipt(&module, &realization, "build-key").unwrap();
+        let receipt_content = fs::read_to_string(realization.join(".calcit-native.cirru")).unwrap();
+        assert!(
+            !receipt_content.contains("calcit-version"),
+            "native receipt must not depend on calcit-version"
+        );
         assert_eq!(
-            verify_native_receipt(&module, &realization, "0.13.72").unwrap(),
+            verify_native_receipt(&module, &realization).unwrap(),
             vec![library.clone()]
         );
         fs::write(&library, b"modified build").unwrap();
-        assert!(verify_native_receipt(&module, &realization, "0.13.72").is_err());
+        assert!(verify_native_receipt(&module, &realization).is_err());
+
+        // Verify expected_link_target keys native realization on (target, ffi versions, commit) only.
+        use md5::Digest;
+        fs::create_dir_all(&module.source).unwrap();
+        fs::write(module.source.join("build.sh"), "#!/bin/sh\n").unwrap();
+        let expected_input = format!(
+            "{}\nffi-buffer={}\nffi-async={}\nffi-resource={}\ncommit={}",
+            super::rust_target_identity(),
+            calcit_native_ffi::BUFFER_PROTOCOL_VERSION,
+            calcit_native_ffi::ASYNC_PROTOCOL_VERSION,
+            calcit_native_ffi::RESOURCE_PROTOCOL_VERSION,
+            module.commit
+        );
+        let expected_key = hex::encode(md5::Md5::digest(expected_input.as_bytes()));
+        let target_path = super::expected_link_target(&module, &root).unwrap();
+        assert_eq!(
+            target_path,
+            root.join("realizations").join(&expected_key),
+            "native realization cache key must exclude calcit_version"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn npm_dependency_conflicts_and_readonly_node_modules_verification() {
+        use super::{
+            check_npm_dependency_conflicts, npm_version_reqs_compatible, verify_npm_dependencies,
+        };
+        use semver::VersionReq;
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let compat = |a: &str, b: &str| {
+            npm_version_reqs_compatible(&[
+                VersionReq::parse(a).unwrap(),
+                VersionReq::parse(b).unwrap(),
+            ])
+        };
+        assert!(compat("^15.0.0", "^15.2.0"));
+        assert!(compat(">=1.0.0, <2.0.0", ">=1.5.0, <3.0.0"));
+        assert!(compat("^15.0.0", "*"));
+        assert!(!compat("^15.0.0", "^16.0.0"));
+        assert!(!compat("~1.2.0", "~1.3.0"));
+        assert!(!compat("=1.2.3", "=1.2.4"));
+        assert!(!compat("^0.2.0", "^0.3.0"));
+        assert!(!compat(">1.0.0", "<1.0.1"));
+
+        let root =
+            std::env::temp_dir().join(format!("calcit-caps-npm-deps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let project_root = root.join("project");
+        let mod_a = root.join("mod-a");
+        let mod_b = root.join("mod-b");
+        fs::create_dir_all(&project_root).unwrap();
+        fs::create_dir_all(&mod_a).unwrap();
+        fs::create_dir_all(&mod_b).unwrap();
+
+        fs::write(
+            mod_a.join("deps.cirru"),
+            "{} (:dependencies $ {}) (:npm-dependencies $ {} (|marked |^15.0.0) (|@scope/ui |^2.0.0))\n",
+        )
+        .unwrap();
+        fs::write(
+            mod_b.join("deps.cirru"),
+            "{} (:dependencies $ {}) (:npm-dependencies $ {} (|marked |^15.2.0))\n",
+        )
+        .unwrap();
+
+        let make_mod = |repo: &str, dir: PathBuf| ResolvedModule {
+            repository: repo.to_string(),
+            reference: "0.1.0".to_string(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            kind: RefKind::Tag,
+            source: dir.clone(),
+            link_target: dir,
+            dependencies: BTreeMap::new(),
+            local_candidate: None,
+        };
+        let graph = ResolvedGraph {
+            root: BTreeMap::new(),
+            modules: BTreeMap::from([
+                (
+                    "org/mod-a".to_string(),
+                    make_mod("org/mod-a", mod_a.clone()),
+                ),
+                (
+                    "org/mod-b".to_string(),
+                    make_mod("org/mod-b", mod_b.clone()),
+                ),
+            ]),
+            requests: BTreeMap::new(),
+            warnings: vec![],
+            notes: vec![],
+        };
+        let root_deps = PackageDeps {
+            version: None,
+            calcit_version: None,
+            dependencies: Default::default(),
+            dev_dependencies: Default::default(),
+            npm_dependencies: BTreeMap::new(),
+        };
+
+        // Compatible requirements across modules pass conflict check
+        assert!(check_npm_dependency_conflicts(&root_deps, &graph).is_ok());
+
+        // Missing node_modules packages are reported as issues (2 missing packages)
+        assert_eq!(
+            verify_npm_dependencies(&root_deps, &graph, &project_root).unwrap(),
+            2
+        );
+
+        // Install satisfying local node_modules manifests (read-only verification)
+        fs::create_dir_all(project_root.join("node_modules/marked")).unwrap();
+        fs::write(
+            project_root.join("node_modules/marked/package.json"),
+            r#"{"name":"marked","version":"15.4.0"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(project_root.join("node_modules/@scope/ui")).unwrap();
+        fs::write(
+            project_root.join("node_modules/@scope/ui/package.json"),
+            r#"{"name":"@scope/ui","version":"2.1.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_npm_dependencies(&root_deps, &graph, &project_root).unwrap(),
+            0
+        );
+
+        // Downgrading marked below mod-b's ^15.2.0 reports 1 issue
+        fs::write(
+            project_root.join("node_modules/marked/package.json"),
+            r#"{"name":"marked","version":"15.1.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_npm_dependencies(&root_deps, &graph, &project_root).unwrap(),
+            1
+        );
+
+        // Incompatible requirement in mod-b (^16.0.0 vs mod-a's ^15.0.0) fails conflict check
+        fs::write(
+            mod_b.join("deps.cirru"),
+            "{} (:dependencies $ {}) (:npm-dependencies $ {} (|marked |^16.0.0))\n",
+        )
+        .unwrap();
+        let err = check_npm_dependency_conflicts(&root_deps, &graph).unwrap_err();
+        assert!(err.contains("marked"), "unexpected error: {err}");
+        assert!(err.contains("org/mod-a"), "unexpected error: {err}");
+        assert!(err.contains("org/mod-b"), "unexpected error: {err}");
+
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2803,7 +3276,6 @@ mod tests {
         let options = GraphOptions {
             project_root: project_root.clone(),
             modules_dir: root.join("modules"),
-            calcit_version: "0.13.72".to_string(),
             ci: false,
             strict_mode: super::StrictMode::Off,
             locked: false,
@@ -3032,7 +3504,6 @@ mod tests {
         let candidate_options = GraphOptions {
             project_root: project_root.clone(),
             modules_dir: modules_dir.clone(),
-            calcit_version: "0.30.1".to_owned(),
             ci: false,
             strict_mode: super::StrictMode::Off,
             locked: false,
@@ -3074,7 +3545,6 @@ mod tests {
         let published_options = GraphOptions {
             project_root: project_root.clone(),
             modules_dir,
-            calcit_version: "0.30.1".to_owned(),
             ci: false,
             strict_mode: super::StrictMode::Off,
             locked: false,
