@@ -15,7 +15,7 @@ use caps_graph::*;
 use cirru_edn::Edn;
 use colored::*;
 use lockfile::{LOCKFILE_NAME, Lockfile};
-use semver::Version;
+use semver::{Version, VersionReq};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
@@ -32,6 +32,7 @@ struct PackageDeps {
     calcit_version: Option<String>,
     dependencies: HashMap<Arc<str>, Arc<str>>,
     dev_dependencies: HashMap<Arc<str>, Arc<str>>,
+    npm_dependencies: BTreeMap<String, String>,
 }
 
 impl TryFrom<Edn> for PackageDeps {
@@ -41,6 +42,7 @@ impl TryFrom<Edn> for PackageDeps {
         let deps_info = value.view_map()?;
         let dependencies = parse_dependency_group(&deps_info, "dependencies")?;
         let dev_dependencies = parse_dependency_group(&deps_info, "dev-dependencies")?;
+        let npm_dependencies = parse_npm_dependencies(&deps_info)?;
         let expected_version: Option<String> = match deps_info.get_or_nil("calcit-version") {
             Edn::Str(s) => Some((*s).to_owned()),
             Edn::Nil => None,
@@ -60,6 +62,7 @@ impl TryFrom<Edn> for PackageDeps {
             calcit_version: expected_version,
             dependencies,
             dev_dependencies,
+            npm_dependencies,
         })
     }
 }
@@ -100,6 +103,59 @@ fn parse_dependency_group(
         }
     }
     Ok(dependencies)
+}
+
+fn is_safe_npm_package_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    match parts.as_slice() {
+        [pkg] => !pkg.is_empty() && *pkg != "." && *pkg != ".." && !pkg.starts_with('@'),
+        [scope, pkg] => {
+            scope.starts_with('@')
+                && scope.len() > 1
+                && *scope != "@."
+                && *scope != "@.."
+                && !pkg.is_empty()
+                && *pkg != "."
+                && *pkg != ".."
+        }
+        _ => false,
+    }
+}
+
+fn parse_npm_dependencies(
+    deps_info: &cirru_edn::EdnMapView,
+) -> Result<BTreeMap<String, String>, String> {
+    #[allow(clippy::mutable_key_type)]
+    let dict = match deps_info.get_or_nil("npm-dependencies") {
+        Edn::Nil => return Ok(BTreeMap::new()),
+        value => value.view_map()?.0,
+    };
+    let mut npm_dependencies = BTreeMap::new();
+    for (key, value) in &dict {
+        match (key, value) {
+            (Edn::Str(pkg), Edn::Str(req_str)) => {
+                if !is_safe_npm_package_name(pkg) {
+                    return Err(format!("invalid npm-dependencies package name: '{pkg}'"));
+                }
+                VersionReq::parse(req_str).map_err(|error| {
+                    format!(
+                        "invalid npm-dependencies requirement for '{pkg}' ('{req_str}'): {error}"
+                    )
+                })?;
+                npm_dependencies.insert(pkg.to_string(), req_str.to_string());
+            }
+            _ => return Err(format!("invalid npm-dependencies entry: {key} {value}")),
+        }
+    }
+    Ok(npm_dependencies)
 }
 
 pub fn main() -> Result<(), String> {
@@ -178,6 +234,7 @@ pub fn main() -> Result<(), String> {
                 calcit_version: None,
                 dependencies: dict,
                 dev_dependencies: Default::default(),
+                npm_dependencies: Default::default(),
             },
             cli_args,
             false,
@@ -207,14 +264,19 @@ pub fn main() -> Result<(), String> {
 
         if let Some(expected) = &deps.calcit_version {
             match detected_calcit_version(&cli_args) {
-                Ok(detected) if expected != &detected.version => eprintln!(
-                    "[Warn] calcit version mismatch, deps.cirru expected {expected}, detected {} from {}",
-                    detected.version, detected.source
-                ),
+                Ok(detected) => match calcit_version_matches(expected, &detected.version) {
+                    Ok(true) => {}
+                    Ok(false) => eprintln!(
+                        "[Warn] calcit version mismatch, deps.cirru expected {expected}, detected {} from {}",
+                        detected.version, detected.source
+                    ),
+                    Err(error) => {
+                        eprintln!("[Warn] unable to verify deps.cirru :calcit-version: {error}")
+                    }
+                },
                 Err(error) => {
                     eprintln!("[Warn] unable to verify deps.cirru :calcit-version: {error}")
                 }
-                _ => {}
             }
         }
 
@@ -361,6 +423,7 @@ pub fn main() -> Result<(), String> {
                 if let Some(required) = required_target.as_deref() {
                     issues += verify_module_targets(&graph, required)?;
                 }
+                issues += verify_npm_dependencies(&deps, &graph, &options.project_root)?;
                 if issues > 0 {
                     return Err(format!("{issues} module verification issue(s) found"));
                 }
@@ -571,18 +634,13 @@ fn install_graph_options(
 }
 
 fn graph_options(
-    deps: &PackageDeps,
+    _deps: &PackageDeps,
     options: &TopLevelCaps,
     build_native: bool,
 ) -> Result<GraphOptions, String> {
     let project_root = project_root_from_input(&options.input)?;
     let global_modules_dir = modules_dir(options)?;
     let local_overrides = parse_local_overrides(&options.overrides, &global_modules_dir)?;
-    let calcit_version = deps
-        .calcit_version
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(|| detected_calcit_version(options).map(|detected| detected.version))?;
     let strict_mode = if options.strict_exact {
         StrictMode::Exact
     } else if options.strict {
@@ -593,7 +651,6 @@ fn graph_options(
     Ok(GraphOptions {
         project_root,
         modules_dir: global_modules_dir,
-        calcit_version,
         ci: options.ci,
         strict_mode,
         locked: options.locked,
@@ -623,6 +680,52 @@ fn project_root_from_input(input: &str) -> Result<PathBuf, String> {
         .map(Path::to_path_buf)
 }
 
+fn is_semver_comparator_prefix(spec: &str) -> bool {
+    spec.starts_with(">=")
+        || spec.starts_with("<=")
+        || spec.starts_with('^')
+        || spec.starts_with('~')
+        || spec.starts_with('>')
+        || spec.starts_with('<')
+        || spec.starts_with('=')
+}
+
+fn validate_calcit_version_spec(expected: &str) -> Result<(), String> {
+    let trimmed = expected.trim();
+    if trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        Version::parse(trimmed)
+            .map(|_| ())
+            .map_err(|error| format!("invalid :calcit-version '{expected}': {error}"))
+    } else if is_semver_comparator_prefix(trimmed) {
+        VersionReq::parse(trimmed)
+            .map(|_| ())
+            .map_err(|error| format!("invalid :calcit-version '{expected}': {error}"))
+    } else {
+        Err(format!(
+            "invalid :calcit-version '{expected}': expected exact SemVer (e.g. 0.79.0) or SemVer requirement (e.g. >=0.79.0, ^0.79.0)"
+        ))
+    }
+}
+
+fn calcit_version_matches(expected: &str, detected: &str) -> Result<bool, String> {
+    let trimmed = expected.trim();
+    if trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        Version::parse(trimmed)
+            .map_err(|error| format!("invalid :calcit-version '{expected}': {error}"))?;
+        Ok(detected == trimmed)
+    } else if is_semver_comparator_prefix(trimmed) {
+        let req = VersionReq::parse(trimmed)
+            .map_err(|error| format!("invalid :calcit-version '{expected}': {error}"))?;
+        let detected_ver = Version::parse(detected)
+            .map_err(|error| format!("invalid detected Calcit version '{detected}': {error}"))?;
+        Ok(req.matches(&detected_ver))
+    } else {
+        Err(format!(
+            "invalid :calcit-version '{expected}': expected exact SemVer (e.g. 0.79.0) or SemVer requirement (e.g. >=0.79.0, ^0.79.0)"
+        ))
+    }
+}
+
 fn verify_toolchain(deps: &PackageDeps, options: &TopLevelCaps) -> Result<(), String> {
     let expected = deps.calcit_version.as_deref().ok_or_else(|| {
         format!(
@@ -630,12 +733,11 @@ fn verify_toolchain(deps: &PackageDeps, options: &TopLevelCaps) -> Result<(), St
             options.input
         )
     })?;
-    Version::parse(expected)
-        .map_err(|error| format!("invalid :calcit-version '{expected}': {error}"))?;
+    validate_calcit_version_spec(expected)?;
     let detected = detected_calcit_version(options)?;
-    if expected != detected.version {
+    if !calcit_version_matches(expected, &detected.version)? {
         return Err(format!(
-            "Calcit toolchain mismatch: {} declares {expected}, but {} reports {}; install Calcit {expected} or upgrade deps.cirru",
+            "Calcit toolchain mismatch: {} declares {expected}, but {} reports {}; install a matching Calcit release or upgrade deps.cirru",
             options.input, detected.source, detected.version
         ));
     }
@@ -643,11 +745,20 @@ fn verify_toolchain(deps: &PackageDeps, options: &TopLevelCaps) -> Result<(), St
     let project_root = graph_options(deps, options, false)?.project_root;
     let package_json = project_root.join("package.json");
     if !package_json.exists() {
-        println!("toolchain: Calcit {expected} verified (no package.json; skipped @calcit/procs)");
+        println!(
+            "toolchain: Calcit {} verified (no package.json; skipped @calcit/procs)",
+            detected.version
+        );
         return Ok(());
     }
 
-    verify_procs_manifest_spec(&package_json, expected)?;
+    if !verify_procs_manifest_spec(&package_json, &detected.version)? {
+        println!(
+            "toolchain: Calcit {} verified (no @calcit/procs in package.json; skipped @calcit/procs)",
+            detected.version
+        );
+        return Ok(());
+    }
 
     let output = Command::new("yarn")
     .args(["node", "-p", "require('@calcit/procs/package.json').version"])
@@ -664,25 +775,25 @@ fn verify_toolchain(deps: &PackageDeps, options: &TopLevelCaps) -> Result<(), St
         .map_err(|error| format!("@calcit/procs version output was not UTF-8: {error}"))?
         .trim()
         .to_owned();
-    verify_installed_procs_version(&installed, expected)?;
-    println!("toolchain: Calcit and @calcit/procs are both {expected}");
+    verify_installed_procs_version(&installed, &detected.version)?;
+    println!(
+        "toolchain: Calcit and @calcit/procs are both {}",
+        detected.version
+    );
     Ok(())
 }
 
-fn verify_procs_manifest_spec(package_json: &Path, expected: &str) -> Result<(), String> {
-    let spec = read_procs_manifest_spec(package_json)?.ok_or_else(|| {
-    format!(
-      "Calcit toolchain mismatch: {} has no @calcit/procs dependency; add `@calcit/procs@{expected}`",
-      package_json.display()
-    )
-  })?;
+fn verify_procs_manifest_spec(package_json: &Path, expected: &str) -> Result<bool, String> {
+    let Some(spec) = read_procs_manifest_spec(package_json)? else {
+        return Ok(false);
+    };
     if spec != expected {
         return Err(format!(
             "Calcit toolchain mismatch: {} declares @calcit/procs@{spec}, expected {expected}; run `caps upgrade --all` or `yarn up @calcit/procs@{expected}`",
             package_json.display()
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn verify_installed_procs_version(installed: &str, expected: &str) -> Result<(), String> {
@@ -701,7 +812,12 @@ fn read_procs_manifest_spec(package_json: &Path) -> Result<Option<String>, Strin
     let package: serde_json::Value = serde_json::from_str(&content)
         .map_err(|error| format!("invalid {}: {error}", package_json.display()))?;
     let mut specs = Vec::new();
-    for section in ["dependencies", "devDependencies"] {
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ] {
         let Some(entries) = package.get(section) else {
             continue;
         };
@@ -722,9 +838,9 @@ fn read_procs_manifest_spec(package_json: &Path) -> Result<Option<String>, Strin
         };
         specs.push(spec.to_owned());
     }
-    if specs.len() > 1 && specs[0] != specs[1] {
+    if specs.len() > 1 && specs.iter().any(|spec| spec != &specs[0]) {
         return Err(format!(
-            "{} declares conflicting @calcit/procs versions in dependencies and devDependencies",
+            "{} declares conflicting @calcit/procs versions across dependency sections",
             package_json.display()
         ));
     }
@@ -1455,14 +1571,16 @@ fn upgrade_packages(
     let effective_calcit_version = if calcit_version_needs_update {
         calcit_version
     } else {
-        deps.calcit_version.as_deref().unwrap_or(calcit_version)
+        deps.calcit_version
+            .as_deref()
+            .filter(|version| Version::parse(version).is_ok())
+            .unwrap_or(calcit_version)
     };
     let procs_needs_sync = if opts.all {
         let package_json = project_root.join("package.json");
         if package_json.exists() {
-            calcit_version_needs_update
-                || read_procs_manifest_spec(&package_json)?
-                    .is_some_and(|spec| spec != effective_calcit_version)
+            read_procs_manifest_spec(&package_json)?
+                .is_some_and(|spec| calcit_version_needs_update || spec != effective_calcit_version)
         } else {
             false
         }
@@ -1504,6 +1622,14 @@ fn sync_calcit_procs_package(project_root: &Path, calcit_version: &str) -> Resul
             "skipping {} sync: no package.json found in {}",
             "@calcit/procs".yellow(),
             project_root.display()
+        );
+        return Ok(());
+    }
+    if read_procs_manifest_spec(&package_json)?.is_none() {
+        println!(
+            "skipping {} sync: {} does not declare @calcit/procs",
+            "@calcit/procs".yellow(),
+            package_json.display()
         );
         return Ok(());
     }
@@ -1834,6 +1960,7 @@ mod tests {
             calcit_version: Some("0.13.72".to_owned()),
             dependencies: HashMap::new(),
             dev_dependencies: HashMap::new(),
+            npm_dependencies: Default::default(),
         };
 
         let graph = install_graph_options(&deps, &options).unwrap();
@@ -1913,10 +2040,15 @@ mod tests {
         let package_json = root.join("package.json");
 
         std::fs::write(&package_json, "{}").unwrap();
-        assert!(
-            verify_procs_manifest_spec(&package_json, "0.13.38")
-                .unwrap_err()
-                .contains("has no @calcit/procs")
+        assert_eq!(
+            verify_procs_manifest_spec(&package_json, "0.13.38"),
+            Ok(false)
+        );
+
+        std::fs::write(&package_json, r#"{"dependencies":{"marked":"^15.0.0"}}"#).unwrap();
+        assert_eq!(
+            verify_procs_manifest_spec(&package_json, "0.13.38"),
+            Ok(false)
         );
 
         std::fs::write(
@@ -1924,8 +2056,32 @@ mod tests {
             r#"{"dependencies":{"@calcit/procs":"0.13.38"}}"#,
         )
         .unwrap();
-        assert!(verify_procs_manifest_spec(&package_json, "0.13.38").is_ok());
+        assert_eq!(
+            verify_procs_manifest_spec(&package_json, "0.13.38"),
+            Ok(true)
+        );
         assert!(verify_installed_procs_version("0.13.38", "0.13.38").is_ok());
+
+        std::fs::write(
+            &package_json,
+            r#"{"peerDependencies":{"@calcit/procs":"0.13.38"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_procs_manifest_spec(&package_json, "0.13.38"),
+            Ok(true)
+        );
+
+        std::fs::write(
+            &package_json,
+            r#"{"optionalDependencies":{"@calcit/procs":"0.13.37"}}"#,
+        )
+        .unwrap();
+        assert!(
+            verify_procs_manifest_spec(&package_json, "0.13.38")
+                .unwrap_err()
+                .contains("expected 0.13.38")
+        );
 
         std::fs::write(
             &package_json,
@@ -1946,6 +2102,108 @@ mod tests {
         assert_eq!(
             project_root_from_input(root.join("nested/deps.cirru").to_str().unwrap()),
             Ok(root.join("nested"))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn calcit_version_matching_supports_exact_and_semver_requirements() {
+        assert_eq!(super::calcit_version_matches("0.79.0", "0.79.0"), Ok(true));
+        assert_eq!(super::calcit_version_matches("0.79.0", "0.79.1"), Ok(false));
+        assert_eq!(
+            super::calcit_version_matches(">=0.79.0", "0.79.0"),
+            Ok(true)
+        );
+        assert_eq!(
+            super::calcit_version_matches(">=0.79.0", "0.80.1"),
+            Ok(true)
+        );
+        assert_eq!(
+            super::calcit_version_matches(">=0.79.0", "0.78.9"),
+            Ok(false)
+        );
+        assert_eq!(super::calcit_version_matches("^0.79.0", "0.79.3"), Ok(true));
+        assert_eq!(
+            super::calcit_version_matches("^0.79.0", "0.80.0"),
+            Ok(false)
+        );
+        assert_eq!(super::calcit_version_matches("~0.79.0", "0.79.5"), Ok(true));
+        assert_eq!(
+            super::calcit_version_matches("~0.79.0", "0.80.0"),
+            Ok(false)
+        );
+        assert_eq!(
+            super::calcit_version_matches(">=0.78.0, <0.81.0", "0.80.0"),
+            Ok(true)
+        );
+        assert_eq!(
+            super::calcit_version_matches(">=0.78.0, <0.81.0", "0.81.0"),
+            Ok(false)
+        );
+        assert_eq!(super::calcit_version_matches("=0.79.0", "0.79.0"), Ok(true));
+        assert_eq!(
+            super::calcit_version_matches("=0.79.0", "0.79.1"),
+            Ok(false)
+        );
+        assert!(super::calcit_version_matches("not-a-version", "0.79.0").is_err());
+        assert!(super::calcit_version_matches("0.79", "0.79.0").is_err());
+    }
+
+    #[test]
+    fn parses_optional_npm_dependencies_and_rejects_invalid_entries() {
+        let legacy = cirru_edn::parse("{} (:calcit-version |0.79.0) (:dependencies $ {})").unwrap();
+        let legacy_deps: PackageDeps = legacy.try_into().unwrap();
+        assert!(legacy_deps.npm_dependencies.is_empty());
+
+        let with_npm = cirru_edn::parse(
+            "{} (:calcit-version |>=0.79.0) (:dependencies $ {}) (:npm-dependencies $ {} (|marked |^15.0.0) (|@scope/pkg \"|>=1.2.0, <2.0.0\"))",
+        )
+        .unwrap();
+        let deps: PackageDeps = with_npm.try_into().unwrap();
+        assert_eq!(
+            deps.npm_dependencies.get("marked").map(String::as_str),
+            Some("^15.0.0")
+        );
+        assert_eq!(
+            deps.npm_dependencies.get("@scope/pkg").map(String::as_str),
+            Some(">=1.2.0, <2.0.0")
+        );
+
+        let bad_req = cirru_edn::parse(
+            "{} (:dependencies $ {}) (:npm-dependencies $ {} (|marked |not-semver))",
+        )
+        .unwrap();
+        assert!(PackageDeps::try_from(bad_req).is_err());
+
+        let bad_name = cirru_edn::parse(
+            "{} (:dependencies $ {}) (:npm-dependencies $ {} (|../escape |^1.0.0))",
+        )
+        .unwrap();
+        assert!(PackageDeps::try_from(bad_name).is_err());
+    }
+
+    #[test]
+    fn sync_calcit_procs_skips_when_package_json_omits_procs() {
+        let root = std::env::temp_dir().join(format!(
+            "calcit-caps-skip-procs-sync-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"marked":"^15.0.0"}}"#,
+        )
+        .unwrap();
+        let original_yarnrc =
+            "npmMinimalAgeGate: 60\nnpmPreapprovedPackages:\n  - \"other-pkg@1.0.0\"\n";
+        std::fs::write(root.join(".yarnrc.yml"), original_yarnrc).unwrap();
+
+        super::sync_calcit_procs_package(&root, "0.79.0").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join(".yarnrc.yml")).unwrap(),
+            original_yarnrc,
+            ".yarnrc.yml must not be modified when @calcit/procs is absent"
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2131,6 +2389,7 @@ mod tests {
             calcit_version: Some("0.13.12".to_string()),
             dependencies: Default::default(),
             dev_dependencies: HashMap::from([(Arc::from("calcit-lang/test"), Arc::from("main"))]),
+            npm_dependencies: Default::default(),
         };
         super::write_deps_file(path.to_str().unwrap(), &deps).unwrap();
         let parsed = cirru_edn::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -2215,6 +2474,7 @@ mod tests {
             calcit_version: None,
             dependencies: Default::default(),
             dev_dependencies: Default::default(),
+            npm_dependencies: Default::default(),
         };
         super::write_deps_file(path.to_str().unwrap(), &deps).unwrap();
 
