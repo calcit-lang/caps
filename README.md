@@ -36,6 +36,8 @@ caps --override Respo/respo-ui.calcit=../respo-ui.calcit verify --toolchain
 caps reset
 caps --strict --locked
 caps --strict-exact
+caps upgrade calcit-lang/calcit.web@0.5.2
+caps upgrade --dry-run calcit-lang/calcit.web@0.5.2
 caps upgrade --all
 caps upgrade --lock
 ```
@@ -105,8 +107,12 @@ caps reset
   （`>=1.0.0` 同 major、`0.y.z (y > 0)` 同 `0.y`，以及在根 `deps.cirru` 或 `caps.lock.cirru`
   中显式裁决的 `0.0.z`），同时仍拒绝跨破坏性版本分叉、branch 引用与本地候选。需要零版本提升
   检查时可使用 `--strict-exact`。
-- **一键全量升级**：`caps upgrade --all` 并发升级全部 `:dependencies` / `:dev-dependencies`、
-  同步 `:calcit-version` 与 `@calcit/procs`，并刷新 `caps.lock.cirru` 与 `.calcit/modules/`；
+- **一键升级与定向版本升级**：`caps upgrade <org/repo>@<ref>` 可将已有直接依赖（含
+  `:dev-dependencies`）定向更新到指定 tag/branch/commit，并同步刷新 `caps.lock.cirru`
+  与 `.calcit/modules/`（远端解析失败时不会改写 `deps.cirru`）；`caps upgrade <org/repo>`
+  升级到最新 SemVer tag；`caps upgrade --dry-run ...` 仅预览变更而不修改文件；
+  `caps upgrade --all` 并发升级全部 `:dependencies` / `:dev-dependencies`、同步
+  `:calcit-version` 与 `@calcit/procs`，并刷新 `caps.lock.cirru` 与 `.calcit/modules/`；
   `caps upgrade --lock` 在不修改 `deps.cirru` 的前提下刷新传递依赖与 `caps.lock.cirru`。
 
 ## Compatibility and releases / 兼容与发布
