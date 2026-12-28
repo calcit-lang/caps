@@ -504,35 +504,122 @@ pub fn main() -> Result<(), String> {
                     let refresh_mode = if opts.packages.is_empty() {
                         LockRefreshMode::RefreshAll
                     } else {
-                        let targeted = opts
-                            .packages
-                            .iter()
-                            .map(|p| normalize_package_name(p))
-                            .collect::<Result<BTreeSet<String>, String>>()?;
+                        let mut targeted = BTreeSet::new();
+                        for raw in &opts.packages {
+                            let (pkg, explicit_ref) = parse_upgrade_package_spec(raw)?;
+                            if explicit_ref.is_some() {
+                                return Err(
+                                    "cannot specify an explicit ref ('@<ref>') together with --lock; --lock does not modify deps.cirru (omit --lock to update deps.cirru and caps.lock.cirru)"
+                                        .to_owned(),
+                                );
+                            }
+                            targeted.insert(pkg);
+                        }
                         LockRefreshMode::RefreshPackages(targeted)
                     };
+                    if opts.dry_run {
+                        match &refresh_mode {
+                            LockRefreshMode::RefreshAll => println!(
+                                "[dry-run] would refresh all entries in {LOCKFILE_NAME} without modifying {}",
+                                cli_args.input
+                            ),
+                            LockRefreshMode::RefreshPackages(pkgs) => println!(
+                                "[dry-run] would refresh {} in {LOCKFILE_NAME} without modifying {}",
+                                pkgs.iter().cloned().collect::<Vec<_>>().join(", "),
+                                cli_args.input
+                            ),
+                            LockRefreshMode::Respect => {}
+                        }
+                        println!("[dry-run] no files were modified.");
+                        return Ok(());
+                    }
                     println!(
                         "Refreshing {LOCKFILE_NAME} without modifying {}...",
                         cli_args.input
                     );
                     download_deps(deps, cli_args, true, refresh_mode)?;
                 } else {
-                    let calcit_version = detected_calcit_version(&cli_args)?.version;
-                    let (updated, refresh_mode) =
-                        upgrade_packages(deps, &cli_args.input, opts, &calcit_version)?;
-                    if updated {
+                    let calcit_version = if opts.all {
+                        detected_calcit_version(&cli_args)?.version
+                    } else {
+                        String::new()
+                    };
+                    let plan =
+                        plan_upgrade_packages(&deps, &cli_args.input, opts, &calcit_version)?;
+                    let deps_will_change =
+                        !plan.outdated_packages.is_empty() || plan.calcit_version_needs_update;
+
+                    if opts.dry_run {
+                        if deps_will_change {
+                            println!("\n[dry-run] would update {}:", cli_args.input);
+                            for (pkg, old_ref, new_ref) in &plan.outdated_packages {
+                                println!("  {pkg}: {old_ref} -> {new_ref}");
+                            }
+                            if plan.calcit_version_needs_update {
+                                println!(
+                                    "  :calcit-version: {} -> {}",
+                                    deps.calcit_version.as_deref().unwrap_or("<missing>"),
+                                    calcit_version
+                                );
+                            }
+                        } else {
+                            println!(
+                                "\n[dry-run] direct dependencies in {} are already up to date.",
+                                cli_args.input
+                            );
+                        }
+                        if plan.procs_needs_sync {
+                            println!(
+                                "[dry-run] would sync @calcit/procs to {}",
+                                plan.effective_calcit_version
+                            );
+                        }
+                        println!("[dry-run] would refresh {LOCKFILE_NAME} and .calcit/modules.");
+                        println!("[dry-run] no files were modified.");
+                        return Ok(());
+                    }
+
+                    let mut updated_deps = deps;
+                    if plan.calcit_version_needs_update {
+                        updated_deps.calcit_version = Some(calcit_version.clone());
+                    }
+                    for (org_and_folder, _old_version, new_version) in &plan.outdated_packages {
+                        if let Some(version) = updated_deps.dependencies.get_mut(org_and_folder) {
+                            *version = new_version.clone().into();
+                        }
+                        if let Some(version) = updated_deps.dev_dependencies.get_mut(org_and_folder)
+                        {
+                            *version = new_version.clone().into();
+                        }
+                    }
+
+                    if deps_will_change {
                         println!("\nDownloading updated dependencies...");
                     } else {
                         println!("\nRefreshing resolved graph and {LOCKFILE_NAME}...");
                     }
-                    let content = fs::read_to_string(&cli_args.input).map_err(|e| e.to_string())?;
-                    let parsed = cirru_edn::parse(&content).map_err(|e| {
-                        eprintln!("\nFailed to parse '{}':", cli_args.input);
-                        eprintln!("{e}");
-                        format!("Failed to parse '{}'", cli_args.input)
-                    })?;
-                    let updated_deps: PackageDeps = parsed.try_into()?;
-                    download_deps(updated_deps, cli_args, true, refresh_mode)?;
+                    let deps_file = cli_args.input.clone();
+                    download_deps(updated_deps, cli_args, true, plan.refresh_mode)?;
+
+                    let mut updated = false;
+                    if deps_will_change {
+                        update_deps_file(
+                            &plan.outdated_packages,
+                            plan.calcit_version_needs_update,
+                            &deps_file,
+                            &calcit_version,
+                        )?;
+                        println!("deps.cirru updated successfully!");
+                        updated = true;
+                    }
+                    if plan.procs_needs_sync {
+                        let project_root = project_root_from_input(&deps_file)?;
+                        sync_calcit_procs_package(&project_root, &plan.effective_calcit_version)?;
+                        updated = true;
+                    }
+                    if !updated {
+                        println!("Direct dependencies in deps.cirru are already up to date.");
+                    }
                 }
             }
             Some(SubCommand::Add(opts)) => {
@@ -1306,7 +1393,7 @@ struct VersionBumpCaps {
 /// upgrade dependencies and refresh caps.lock.cirru
 #[argh(subcommand, name = "upgrade")]
 struct UpgradeCaps {
-    /// packages to upgrade
+    /// packages to upgrade (`org/repo` for latest SemVer tag, or `org/repo@<ref>` for an explicit ref)
     #[argh(positional)]
     packages: Vec<String>,
     /// upgrade all direct dependencies, :calcit-version, @calcit/procs, and caps.lock.cirru
@@ -1315,6 +1402,9 @@ struct UpgradeCaps {
     /// refresh transitive dependencies and caps.lock.cirru without modifying deps.cirru
     #[argh(switch)]
     lock: bool,
+    /// preview planned upgrades without modifying deps.cirru, caps.lock.cirru, or .calcit/modules
+    #[argh(switch)]
+    dry_run: bool,
 }
 
 #[derive(FromArgs, PartialEq, Debug, Clone)]
@@ -1702,47 +1792,128 @@ fn update_deps_file(
     write_deps_file(deps_file, &deps)
 }
 
-fn upgrade_packages(
-    deps: PackageDeps,
+fn parse_upgrade_package_spec(raw: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = raw.trim();
+    let prefix_len = if trimmed.starts_with("git@github.com:") {
+        "git@github.com:".len()
+    } else if trimmed.starts_with("https://github.com/") {
+        "https://github.com/".len()
+    } else if trimmed.starts_with("http://github.com/") {
+        "http://github.com/".len()
+    } else {
+        0
+    };
+
+    let (package_part, explicit_ref) = match trimmed[prefix_len..].find('@') {
+        Some(rel_idx) => {
+            let split_at = prefix_len + rel_idx;
+            let (package, rest) = trimmed.split_at(split_at);
+            let reference = rest.strip_prefix('@').unwrap_or("").trim();
+            if reference.is_empty() {
+                return Err(format!(
+                    "missing version/ref after '@' in '{raw}', expected org/repo@<ref>"
+                ));
+            }
+            if reference.chars().any(char::is_whitespace) {
+                return Err(format!(
+                    "invalid version/ref '{reference}' in '{raw}': ref must not contain whitespace"
+                ));
+            }
+            (package, Some(reference.to_owned()))
+        }
+        None => (trimmed, None),
+    };
+
+    let normalized = normalize_package_name(package_part)?;
+    Ok((normalized, explicit_ref))
+}
+
+struct UpgradePlan {
+    outdated_packages: Vec<(Arc<str>, Arc<str>, String)>,
+    calcit_version_needs_update: bool,
+    effective_calcit_version: String,
+    procs_needs_sync: bool,
+    refresh_mode: LockRefreshMode,
+}
+
+fn plan_upgrade_packages(
+    deps: &PackageDeps,
     deps_file: &str,
     opts: &UpgradeCaps,
     calcit_version: &str,
-) -> Result<(bool, LockRefreshMode), String> {
+) -> Result<UpgradePlan, String> {
     let mut outdated_packages = Vec::new();
     let mut children = vec![];
 
-    let targets: Vec<Arc<str>> = if opts.all {
-        deps.root_dependencies()?.keys().cloned().collect()
+    let targets: Vec<(Arc<str>, Option<String>)> = if opts.all {
+        deps.root_dependencies()?
+            .keys()
+            .cloned()
+            .map(|pkg| (pkg, None))
+            .collect()
     } else {
-        opts.packages
-            .iter()
-            .map(|p| normalize_package_name(p).map(|s| s.into()))
-            .collect::<Result<Vec<Arc<str>>, String>>()?
+        let mut seen = BTreeSet::new();
+        let mut parsed = Vec::with_capacity(opts.packages.len());
+        for raw in &opts.packages {
+            let (pkg, explicit_ref) = parse_upgrade_package_spec(raw)?;
+            if !seen.insert(pkg.clone()) {
+                return Err(format!(
+                    "duplicate package '{pkg}' in upgrade arguments; specify each package at most once"
+                ));
+            }
+            parsed.push((Arc::from(pkg), explicit_ref));
+        }
+        parsed
     };
 
     if targets.is_empty() && !opts.all {
         return Err("no packages to upgrade; pass package names, --all, or --lock".to_string());
     }
 
-    for org_and_folder in &targets {
+    for (org_and_folder, explicit_ref) in &targets {
         if let Some(version) = deps
             .dependencies
             .get(org_and_folder)
             .or_else(|| deps.dev_dependencies.get(org_and_folder))
         {
-            let org_and_folder_clone = org_and_folder.clone();
-            let version_clone = version.clone();
-            let ret = thread::spawn(move || {
-                let ret = show_package_versions(org_and_folder_clone, version_clone);
-                if let Err(e) = ret {
-                    err_println(format!("{e}\n"));
-                    return None;
+            if let Some(target_ref) = explicit_ref {
+                if target_ref != version.as_ref() {
+                    print_column(
+                        org_and_folder.yellow(),
+                        version.yellow(),
+                        target_ref.yellow(),
+                        "Target".yellow(),
+                    );
+                    outdated_packages.push((
+                        org_and_folder.clone(),
+                        version.clone(),
+                        target_ref.clone(),
+                    ));
+                } else {
+                    print_column(
+                        org_and_folder.dimmed(),
+                        version.dimmed(),
+                        target_ref.dimmed(),
+                        "√".dimmed(),
+                    );
                 }
-                ret.ok()
-            });
-            children.push((org_and_folder.clone(), version.clone(), ret));
+            } else {
+                let org_and_folder_clone = org_and_folder.clone();
+                let version_clone = version.clone();
+                let ret = thread::spawn(move || {
+                    let ret = show_package_versions(org_and_folder_clone, version_clone);
+                    if let Err(e) = ret {
+                        err_println(format!("{e}\n"));
+                        return None;
+                    }
+                    ret.ok()
+                });
+                children.push((org_and_folder.clone(), version.clone(), ret));
+            }
         } else {
-            return Err(format!("package {org_and_folder} not found in deps.cirru"));
+            return Err(format!(
+                "package {org_and_folder} not found in {deps_file}; use `caps add` to add a new dependency"
+            ));
         }
     }
 
@@ -1772,12 +1943,13 @@ fn upgrade_packages(
 
     let project_root = project_root_from_input(deps_file)?;
     let effective_calcit_version = if calcit_version_needs_update {
-        calcit_version
+        calcit_version.to_owned()
     } else {
         deps.calcit_version
             .as_deref()
             .filter(|version| Version::parse(version).is_ok())
             .unwrap_or(calcit_version)
+            .to_owned()
     };
     let procs_needs_sync = if opts.all {
         let package_json = project_root.join("package.json");
@@ -1794,28 +1966,16 @@ fn upgrade_packages(
     let refresh_mode = if opts.all {
         LockRefreshMode::RefreshAll
     } else {
-        LockRefreshMode::RefreshPackages(targets.iter().map(|t| t.to_string()).collect())
+        LockRefreshMode::RefreshPackages(targets.iter().map(|(t, _)| t.to_string()).collect())
     };
 
-    let mut updated = false;
-    if !outdated_packages.is_empty() || calcit_version_needs_update {
-        update_deps_file(
-            &outdated_packages,
-            calcit_version_needs_update,
-            deps_file,
-            calcit_version,
-        )?;
-        println!("deps.cirru updated successfully!");
-        updated = true;
-    }
-    if procs_needs_sync {
-        sync_calcit_procs_package(&project_root, effective_calcit_version)?;
-        updated = true;
-    }
-    if !updated {
-        println!("Direct dependencies in deps.cirru are already up to date.");
-    }
-    Ok((updated, refresh_mode))
+    Ok(UpgradePlan {
+        outdated_packages,
+        calcit_version_needs_update,
+        effective_calcit_version,
+        procs_needs_sync,
+        refresh_mode,
+    })
 }
 
 fn sync_calcit_procs_package(project_root: &Path, calcit_version: &str) -> Result<(), String> {
@@ -2971,6 +3131,79 @@ mod tests {
         assert_eq!(
             super::rewrite_yarnrc_preapproved_procs(no_age_gate, "0.76.0"),
             None
+        );
+    }
+
+    #[test]
+    fn parse_upgrade_package_spec_handles_explicit_refs_urls_and_errors() {
+        assert_eq!(
+            super::parse_upgrade_package_spec("calcit-lang/calcit.web@0.5.2").unwrap(),
+            (
+                "calcit-lang/calcit.web".to_string(),
+                Some("0.5.2".to_string())
+            )
+        );
+        assert_eq!(
+            super::parse_upgrade_package_spec("calcit-lang/calcit.web").unwrap(),
+            ("calcit-lang/calcit.web".to_string(), None)
+        );
+        assert_eq!(
+            super::parse_upgrade_package_spec("calcit-lang/calcit.web@feature/new-api").unwrap(),
+            (
+                "calcit-lang/calcit.web".to_string(),
+                Some("feature/new-api".to_string())
+            )
+        );
+        assert_eq!(
+            super::parse_upgrade_package_spec(
+                "https://github.com/calcit-lang/calcit.web.git@0.5.2"
+            )
+            .unwrap(),
+            (
+                "calcit-lang/calcit.web".to_string(),
+                Some("0.5.2".to_string())
+            )
+        );
+        assert_eq!(
+            super::parse_upgrade_package_spec("git@github.com:calcit-lang/calcit.web.git").unwrap(),
+            ("calcit-lang/calcit.web".to_string(), None)
+        );
+        assert_eq!(
+            super::parse_upgrade_package_spec("git@github.com:calcit-lang/calcit.web.git@0.5.2")
+                .unwrap(),
+            (
+                "calcit-lang/calcit.web".to_string(),
+                Some("0.5.2".to_string())
+            )
+        );
+
+        assert!(
+            super::parse_upgrade_package_spec("calcit-lang/calcit.web@")
+                .unwrap_err()
+                .contains("missing version/ref")
+        );
+        assert!(
+            super::parse_upgrade_package_spec("calcit-lang/calcit.web@0.5.2 extra")
+                .unwrap_err()
+                .contains("whitespace")
+        );
+    }
+
+    #[test]
+    fn upgrade_subcommand_parses_explicit_ref_and_dry_run_flag() {
+        let parsed = TopLevelCaps::from_args(
+            &["caps"],
+            &["upgrade", "--dry-run", "calcit-lang/calcit.web@0.5.2"],
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.subcommand,
+            Some(SubCommand::Upgrade(super::UpgradeCaps {
+                packages: vec!["calcit-lang/calcit.web@0.5.2".to_string()],
+                all: false,
+                lock: false,
+                dry_run: true,
+            }))
         );
     }
 }

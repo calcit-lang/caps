@@ -1979,3 +1979,270 @@ fn verify_validates_wasi_components_header_and_sha256() {
         "expected SHA-256 mismatch with expected/actual hex digests in stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn upgrade_explicit_ref_updates_deps_lockfile_and_preserves_other_entries() {
+    let dir = TestDir::new("upgrade-explicit-ref");
+    let remotes_dir = dir.path().join("remotes");
+    let work_dir = dir.path().join("work");
+    let modules_dir = dir.path().join("modules");
+    let project_dir = dir.path().join("project");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+
+    let lib_a_commits = create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-a",
+        &[
+            ("0.5.0", "{} (:version |0.5.0) (:dependencies $ {})\n"),
+            ("0.5.2", "{} (:version |0.5.2) (:dependencies $ {})\n"),
+            ("0.6.0", "{} (:version |0.6.0) (:dependencies $ {})\n"),
+        ],
+    );
+    let lib_b_commits = create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-b",
+        &[
+            ("0.1.0", "{} (:version |0.1.0) (:dependencies $ {})\n"),
+            ("0.2.0", "{} (:version |0.2.0) (:dependencies $ {})\n"),
+        ],
+    );
+    let dev_commits = create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "dev-tool",
+        &[
+            ("0.1.0", "{} (:version |0.1.0) (:dependencies $ {})\n"),
+            ("0.1.5", "{} (:version |0.1.5) (:dependencies $ {})\n"),
+        ],
+    );
+
+    let deps_path = project_dir.join("deps.cirru");
+    let lock_path = project_dir.join("caps.lock.cirru");
+    fs::write(
+        &deps_path,
+        "{} (:package |demo-app) (:version |1.0.0) (:calcit-version |0.32.1) (:targets $ [] :browser :node)\n  :dependencies $ {} (|org/lib-a |0.5.0) (|org/lib-b |0.1.0)\n  :dev-dependencies $ {} (|org/dev-tool |0.1.0)\n",
+    )
+    .expect("write deps.cirru");
+
+    let initial = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1"],
+    );
+    assert!(
+        initial.status.success(),
+        "initial install failed:\n{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+
+    // --dry-run must preview the change without mutating deps.cirru or caps.lock.cirru.
+    let before_dry_run = snapshot_files(&[deps_path.clone(), lock_path.clone()]);
+    let dry_run = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["upgrade", "--dry-run", "org/lib-a@0.5.2"],
+    );
+    assert!(
+        dry_run.status.success(),
+        "upgrade --dry-run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&dry_run.stdout),
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry_run.stdout);
+    assert!(
+        dry_stdout.contains("org/lib-a: 0.5.0 -> 0.5.2")
+            && dry_stdout.contains("[dry-run] no files were modified."),
+        "unexpected dry-run stdout:\n{dry_stdout}"
+    );
+    assert_files_unchanged(&before_dry_run);
+
+    // Upgrade org/lib-a to explicit ref 0.5.2 (not latest 0.6.0).
+    let upgrade_a = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["upgrade", "org/lib-a@0.5.2"],
+    );
+    assert!(
+        upgrade_a.status.success(),
+        "upgrade org/lib-a@0.5.2 failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&upgrade_a.stdout),
+        String::from_utf8_lossy(&upgrade_a.stderr)
+    );
+
+    let deps_after_a = fs::read_to_string(&deps_path).expect("read deps.cirru");
+    let parsed_a = cirru_edn::parse(&deps_after_a).expect("parse deps.cirru");
+    let map_a = parsed_a.view_map().expect("deps.cirru map");
+    assert_eq!(map_a.get_or_nil("package"), Edn::str("demo-app"));
+    assert_eq!(map_a.get_or_nil("version"), Edn::str("1.0.0"));
+    assert_eq!(map_a.get_or_nil("calcit-version"), Edn::str("0.32.1"));
+    assert_eq!(
+        map_a.get_or_nil("targets"),
+        Edn::from(vec![Edn::tag("browser"), Edn::tag("node")])
+    );
+    let deps_map_a = map_a
+        .get_or_nil("dependencies")
+        .view_map()
+        .expect("dependencies map");
+    assert_eq!(deps_map_a.get_or_nil("org/lib-a"), Edn::str("0.5.2"));
+    assert_eq!(deps_map_a.get_or_nil("org/lib-b"), Edn::str("0.1.0"));
+    let dev_map_a = map_a
+        .get_or_nil("dev-dependencies")
+        .view_map()
+        .expect("dev-dependencies map");
+    assert_eq!(dev_map_a.get_or_nil("org/dev-tool"), Edn::str("0.1.0"));
+
+    let lock_after_a = fs::read_to_string(&lock_path).expect("read caps.lock.cirru");
+    assert!(lock_after_a.contains(&lib_a_commits["0.5.2"]));
+    assert!(lock_after_a.contains(&lib_b_commits["0.1.0"]));
+    assert!(lock_after_a.contains(&dev_commits["0.1.0"]));
+
+    let verify_a = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &[
+            "--calcit-version",
+            "0.32.1",
+            "--strict",
+            "--locked",
+            "verify",
+        ],
+    );
+    assert!(
+        verify_a.status.success(),
+        "locked verify after upgrade failed:\n{}",
+        String::from_utf8_lossy(&verify_a.stderr)
+    );
+
+    // Also support upgrading a :dev-dependencies entry via explicit ref.
+    let upgrade_dev = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["upgrade", "org/dev-tool@0.1.5"],
+    );
+    assert!(
+        upgrade_dev.status.success(),
+        "upgrade org/dev-tool@0.1.5 failed:\n{}",
+        String::from_utf8_lossy(&upgrade_dev.stderr)
+    );
+    let deps_after_dev = fs::read_to_string(&deps_path).expect("read deps.cirru");
+    assert!(deps_after_dev.contains("|org/dev-tool |0.1.5"));
+    assert!(deps_after_dev.contains("|org/lib-a |0.5.2"));
+    assert!(deps_after_dev.contains("|org/lib-b |0.1.0"));
+    let lock_after_dev = fs::read_to_string(&lock_path).expect("read caps.lock.cirru");
+    assert!(lock_after_dev.contains(&dev_commits["0.1.5"]));
+
+    let verify_dev = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &[
+            "--calcit-version",
+            "0.32.1",
+            "--strict",
+            "--locked",
+            "verify",
+        ],
+    );
+    assert!(
+        verify_dev.status.success(),
+        "locked verify after dev upgrade failed:\n{}",
+        String::from_utf8_lossy(&verify_dev.stderr)
+    );
+}
+
+#[test]
+fn upgrade_explicit_ref_rejects_unknown_package_invalid_ref_and_lock_combo() {
+    let dir = TestDir::new("upgrade-explicit-ref-errors");
+    let remotes_dir = dir.path().join("remotes");
+    let work_dir = dir.path().join("work");
+    let modules_dir = dir.path().join("modules");
+    let project_dir = dir.path().join("project");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+
+    create_remote_repo_with_tags(
+        &remotes_dir,
+        &work_dir,
+        "org",
+        "lib-a",
+        &[("0.5.0", "{} (:version |0.5.0) (:dependencies $ {})\n")],
+    );
+
+    let deps_path = project_dir.join("deps.cirru");
+    let lock_path = project_dir.join("caps.lock.cirru");
+    fs::write(
+        &deps_path,
+        "{} (:version |1.0.0) (:calcit-version |0.32.1)\n  :dependencies $ {} (|org/lib-a |0.5.0)\n",
+    )
+    .expect("write deps.cirru");
+
+    let initial = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--calcit-version", "0.32.1"],
+    );
+    assert!(initial.status.success());
+
+    let before = snapshot_files(&[deps_path.clone(), lock_path.clone()]);
+
+    // Unknown dependency must fail clearly without modifying files.
+    let unknown = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["upgrade", "org/unknown@0.1.0"],
+    );
+    assert!(!unknown.status.success());
+    let unknown_stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(
+        unknown_stderr.contains("package org/unknown not found")
+            && unknown_stderr.contains("caps add"),
+        "expected clear unknown-package error, got:\n{unknown_stderr}"
+    );
+    assert_files_unchanged(&before);
+
+    // Duplicate package in arguments must fail clearly.
+    let dup = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["upgrade", "org/lib-a@0.5.0", "org/lib-a@0.5.1"],
+    );
+    assert!(!dup.status.success());
+    assert!(String::from_utf8_lossy(&dup.stderr).contains("duplicate package 'org/lib-a'"));
+    assert_files_unchanged(&before);
+
+    // Explicit ref cannot be combined with --lock.
+    let lock_with_ref = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["upgrade", "--lock", "org/lib-a@0.5.0"],
+    );
+    assert!(!lock_with_ref.status.success());
+    assert!(
+        String::from_utf8_lossy(&lock_with_ref.stderr)
+            .contains("cannot specify an explicit ref ('@<ref>') together with --lock")
+    );
+    assert_files_unchanged(&before);
+
+    // Nonexistent remote ref must fail atomically without mutating deps.cirru or caps.lock.cirru.
+    let missing_ref = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["upgrade", "org/lib-a@9.9.9"],
+    );
+    assert!(!missing_ref.status.success());
+    assert_files_unchanged(&before);
+}
