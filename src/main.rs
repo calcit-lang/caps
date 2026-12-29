@@ -407,6 +407,18 @@ pub fn main() -> Result<(), String> {
         );
         return Ok(());
     }
+    if let Some(SubCommand::Outdated(opts)) = &cli_args.subcommand
+        && opts.toolchain
+    {
+        if opts.yes {
+            return Err(
+                "cannot combine `caps outdated --toolchain` with `--yes`; `--toolchain` only checks local calcit and caps binaries against remote releases"
+                    .to_owned(),
+            );
+        }
+        check_toolchain_outdated(&cli_args, opts.pre, opts.format.as_deref())?;
+        return Ok(());
+    }
     if let Some(SubCommand::Download(dep_names)) = &cli_args.subcommand {
         if dep_names.packages.is_empty() {
             eprintln!("Error: no packages to download!");
@@ -475,6 +487,12 @@ pub fn main() -> Result<(), String> {
 
         match &cli_args.subcommand {
             Some(SubCommand::Outdated(opts)) => {
+                if opts.pre || opts.format.is_some() {
+                    return Err(
+                        "`--pre` and `--format` on `caps outdated` are only supported together with `--toolchain`"
+                            .to_owned(),
+                    );
+                }
                 let calcit_version = detected_calcit_version(&cli_args)?.version;
                 let updated = outdated_tags(deps, &cli_args.input, opts.yes, &calcit_version)?;
                 if updated {
@@ -1414,6 +1432,15 @@ struct OutdatedCaps {
     /// update deps.cirru directly without interactive confirmation
     #[argh(switch, short = 'y', long = "yes")]
     yes: bool,
+    /// check whether local calcit and caps binaries match the latest remote releases
+    #[argh(switch)]
+    toolchain: bool,
+    /// include pre-release SemVer tags when checking --toolchain
+    #[argh(switch)]
+    pre: bool,
+    /// output format for --toolchain: human (default), edn, or json
+    #[argh(option)]
+    format: Option<String>,
 }
 
 #[derive(FromArgs, PartialEq, Debug, Clone)]
@@ -1755,6 +1782,311 @@ fn list_remote_tags(url: &str) -> Result<std::process::Output, String> {
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolchainOutputFormat {
+    Human,
+    Edn,
+    Json,
+}
+
+impl ToolchainOutputFormat {
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw {
+            None | Some("human") => Ok(Self::Human),
+            Some("edn") => Ok(Self::Edn),
+            Some("json") => Ok(Self::Json),
+            Some(other) => Err(format!(
+                "invalid --format '{other}' for `caps outdated --toolchain`; expected human, edn, or json"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolchainUpdateStatus {
+    UpToDate,
+    Outdated,
+    Ahead,
+    NotInstalled,
+    Unknown,
+}
+
+impl ToolchainUpdateStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UpToDate => "up-to-date",
+            Self::Outdated => "outdated",
+            Self::Ahead => "ahead",
+            Self::NotInstalled => "not-installed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolchainToolCheck {
+    tool: &'static str,
+    repo: &'static str,
+    installed: Option<String>,
+    latest: Option<String>,
+    status: ToolchainUpdateStatus,
+    hint: String,
+}
+
+fn latest_semver_tag_from_ls_remote(
+    stdout: &str,
+    include_prerelease: bool,
+) -> Option<(String, Version)> {
+    stdout
+        .lines()
+        .filter_map(|line| line.split_once("refs/tags/").map(|(_, tag)| tag.trim()))
+        .filter_map(|tag| {
+            let parsed = Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
+            if !include_prerelease && !parsed.pre.is_empty() {
+                return None;
+            }
+            Some((tag.to_string(), parsed))
+        })
+        .max_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)))
+}
+
+fn fetch_latest_remote_semver_tag(
+    repo: &str,
+    include_prerelease: bool,
+) -> Result<Option<(String, Version)>, String> {
+    let https_url = format!("https://github.com/{repo}.git");
+    let output = match list_remote_tags(&https_url) {
+        Ok(output) => output,
+        Err(https_error) => {
+            let ssh_url = format!("git@github.com:{repo}.git");
+            list_remote_tags(&ssh_url).map_err(|ssh_error| {
+                format!(
+                    "failed to inspect tags for {repo} over HTTPS and SSH:\n  HTTPS: {https_error}\n  SSH: {ssh_error}"
+                )
+            })?
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(latest_semver_tag_from_ls_remote(
+        &stdout,
+        include_prerelease,
+    ))
+}
+
+fn evaluate_toolchain_tool(
+    tool: &'static str,
+    repo: &'static str,
+    installed: Option<String>,
+    remote: Result<Option<(String, Version)>, String>,
+) -> ToolchainToolCheck {
+    match remote {
+        Err(error) => ToolchainToolCheck {
+            tool,
+            repo,
+            installed,
+            latest: None,
+            status: ToolchainUpdateStatus::Unknown,
+            hint: error,
+        },
+        Ok(None) => ToolchainToolCheck {
+            tool,
+            repo,
+            installed,
+            latest: None,
+            status: ToolchainUpdateStatus::Unknown,
+            hint: "no matching SemVer release tags found".to_owned(),
+        },
+        Ok(Some((latest_tag, latest_version))) => match installed {
+            None => ToolchainToolCheck {
+                tool,
+                repo,
+                installed: None,
+                latest: Some(latest_tag.clone()),
+                status: ToolchainUpdateStatus::NotInstalled,
+                hint: format!("install from https://github.com/{repo}/releases/tag/{latest_tag}"),
+            },
+            Some(installed_raw) => {
+                let parsed =
+                    Version::parse(installed_raw.strip_prefix('v').unwrap_or(&installed_raw));
+                let (status, hint) = match parsed {
+                    Ok(current) if current < latest_version => (
+                        ToolchainUpdateStatus::Outdated,
+                        format!("upgrade: https://github.com/{repo}/releases/tag/{latest_tag}"),
+                    ),
+                    Ok(current) if current > latest_version => (
+                        ToolchainUpdateStatus::Ahead,
+                        "ahead of latest release tag".to_owned(),
+                    ),
+                    Ok(_) => (ToolchainUpdateStatus::UpToDate, "up to date".to_owned()),
+                    Err(_) => (
+                        ToolchainUpdateStatus::Unknown,
+                        format!("installed version '{installed_raw}' is not valid SemVer"),
+                    ),
+                };
+                ToolchainToolCheck {
+                    tool,
+                    repo,
+                    installed: Some(installed_raw),
+                    latest: Some(latest_tag),
+                    status,
+                    hint,
+                }
+            }
+        },
+    }
+}
+
+fn format_toolchain_checks_json(checks: &[ToolchainToolCheck]) -> String {
+    let tools: Vec<serde_json::Value> = checks
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "tool": item.tool,
+                "repo": item.repo,
+                "installed": item.installed,
+                "latest": item.latest,
+                "status": item.status.as_str(),
+                "hint": item.hint,
+            })
+        })
+        .collect();
+    let any_outdated = checks.iter().any(|item| {
+        matches!(
+            item.status,
+            ToolchainUpdateStatus::Outdated | ToolchainUpdateStatus::NotInstalled
+        )
+    });
+    serde_json::json!({
+        "ok": !checks.iter().any(|item| item.status == ToolchainUpdateStatus::Unknown),
+        "outdated": any_outdated,
+        "tools": tools,
+    })
+    .to_string()
+}
+
+fn format_toolchain_checks_edn(checks: &[ToolchainToolCheck]) -> String {
+    let any_outdated = checks.iter().any(|item| {
+        matches!(
+            item.status,
+            ToolchainUpdateStatus::Outdated | ToolchainUpdateStatus::NotInstalled
+        )
+    });
+    let ok = !checks
+        .iter()
+        .any(|item| item.status == ToolchainUpdateStatus::Unknown);
+    let mut tool_entries: Vec<Edn> = Vec::with_capacity(checks.len());
+    for item in checks {
+        let mut entry = cirru_edn::EdnMapView::default();
+        entry.insert_key("tool", Edn::str(item.tool));
+        entry.insert_key("repo", Edn::str(item.repo));
+        entry.insert_key(
+            "installed",
+            item.installed.as_deref().map(Edn::str).unwrap_or(Edn::Nil),
+        );
+        entry.insert_key(
+            "latest",
+            item.latest.as_deref().map(Edn::str).unwrap_or(Edn::Nil),
+        );
+        entry.insert_key("status", Edn::tag(item.status.as_str()));
+        entry.insert_key("hint", Edn::str(item.hint.as_str()));
+        tool_entries.push(entry.into());
+    }
+    let mut root = cirru_edn::EdnMapView::default();
+    root.insert_key("ok", Edn::Bool(ok));
+    root.insert_key("outdated", Edn::Bool(any_outdated));
+    root.insert_key("tools", Edn::from(tool_entries));
+    cirru_edn::format(&root.into(), true).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn check_toolchain_outdated(
+    options: &TopLevelCaps,
+    include_prerelease: bool,
+    format_raw: Option<&str>,
+) -> Result<(), String> {
+    let format = ToolchainOutputFormat::parse(format_raw)?;
+    let calcit_installed = detected_calcit_version(options).ok().map(|d| d.version);
+    let caps_installed = Some(env!("CARGO_PKG_VERSION").to_owned());
+
+    let calcit_handle = thread::spawn(move || {
+        fetch_latest_remote_semver_tag("calcit-lang/calcit", include_prerelease)
+    });
+    let caps_handle = thread::spawn(move || {
+        fetch_latest_remote_semver_tag("calcit-lang/caps", include_prerelease)
+    });
+
+    let calcit_remote = calcit_handle
+        .join()
+        .map_err(|_| "toolchain check worker panicked for calcit-lang/calcit".to_owned())?;
+    let caps_remote = caps_handle
+        .join()
+        .map_err(|_| "toolchain check worker panicked for calcit-lang/caps".to_owned())?;
+
+    let checks = vec![
+        evaluate_toolchain_tool(
+            "calcit",
+            "calcit-lang/calcit",
+            calcit_installed,
+            calcit_remote,
+        ),
+        evaluate_toolchain_tool("caps", "calcit-lang/caps", caps_installed, caps_remote),
+    ];
+
+    match format {
+        ToolchainOutputFormat::Json => {
+            println!("{}", format_toolchain_checks_json(&checks));
+        }
+        ToolchainOutputFormat::Edn => {
+            print!("{}", format_toolchain_checks_edn(&checks));
+        }
+        ToolchainOutputFormat::Human => {
+            print_column(
+                "tool".dimmed(),
+                "installed".dimmed(),
+                "latest".dimmed(),
+                "status".dimmed(),
+            );
+            println!();
+            for item in &checks {
+                let installed_text = item.installed.as_deref().unwrap_or("not installed");
+                let latest_text = item.latest.as_deref().unwrap_or("-");
+                match item.status {
+                    ToolchainUpdateStatus::UpToDate => print_column(
+                        item.tool.dimmed(),
+                        installed_text.dimmed(),
+                        latest_text.dimmed(),
+                        "√ up to date".dimmed(),
+                    ),
+                    ToolchainUpdateStatus::Outdated => print_column(
+                        item.tool.yellow(),
+                        installed_text.yellow(),
+                        latest_text.yellow(),
+                        format!("Outdated ({})", item.hint).yellow(),
+                    ),
+                    ToolchainUpdateStatus::Ahead => print_column(
+                        item.tool.cyan(),
+                        installed_text.cyan(),
+                        latest_text.cyan(),
+                        item.hint.cyan(),
+                    ),
+                    ToolchainUpdateStatus::NotInstalled => print_column(
+                        item.tool.yellow(),
+                        installed_text.yellow(),
+                        latest_text.yellow(),
+                        item.hint.yellow(),
+                    ),
+                    ToolchainUpdateStatus::Unknown => print_column(
+                        item.tool.red(),
+                        installed_text.red(),
+                        latest_text.red(),
+                        item.hint.red(),
+                    ),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn update_deps_file(
@@ -3205,5 +3537,99 @@ mod tests {
                 dry_run: true,
             }))
         );
+    }
+
+    #[test]
+    fn outdated_toolchain_flags_parse() {
+        let parsed = TopLevelCaps::from_args(
+            &["caps"],
+            &["outdated", "--toolchain", "--pre", "--format", "edn"],
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.subcommand,
+            Some(SubCommand::Outdated(super::OutdatedCaps {
+                yes: false,
+                toolchain: true,
+                pre: true,
+                format: Some("edn".to_string()),
+            }))
+        );
+    }
+
+    #[test]
+    fn latest_semver_tag_filters_prereleases_by_default() {
+        let ls_remote = "\
+1111111111111111111111111111111111111111\trefs/tags/0.80.7\n\
+2222222222222222222222222222222222222222\trefs/tags/0.80.10\n\
+3333333333333333333333333333333333333333\trefs/tags/0.81.0-alpha.1\n\
+4444444444444444444444444444444444444444\trefs/tags/not-semver\n";
+        let stable = super::latest_semver_tag_from_ls_remote(ls_remote, false).unwrap();
+        assert_eq!(stable.0, "0.80.10");
+        let with_pre = super::latest_semver_tag_from_ls_remote(ls_remote, true).unwrap();
+        assert_eq!(with_pre.0, "0.81.0-alpha.1");
+    }
+
+    #[test]
+    fn evaluate_toolchain_tool_classifies_all_states() {
+        use semver::Version;
+        let up_to_date = super::evaluate_toolchain_tool(
+            "calcit",
+            "calcit-lang/calcit",
+            Some("0.80.7".to_string()),
+            Ok(Some((
+                "0.80.7".to_string(),
+                Version::parse("0.80.7").unwrap(),
+            ))),
+        );
+        assert_eq!(up_to_date.status, super::ToolchainUpdateStatus::UpToDate);
+
+        let outdated = super::evaluate_toolchain_tool(
+            "caps",
+            "calcit-lang/caps",
+            Some("0.3.1".to_string()),
+            Ok(Some((
+                "0.3.2".to_string(),
+                Version::parse("0.3.2").unwrap(),
+            ))),
+        );
+        assert_eq!(outdated.status, super::ToolchainUpdateStatus::Outdated);
+        assert!(
+            outdated
+                .hint
+                .contains("calcit-lang/caps/releases/tag/0.3.2")
+        );
+
+        let ahead = super::evaluate_toolchain_tool(
+            "caps",
+            "calcit-lang/caps",
+            Some("0.3.3".to_string()),
+            Ok(Some((
+                "0.3.2".to_string(),
+                Version::parse("0.3.2").unwrap(),
+            ))),
+        );
+        assert_eq!(ahead.status, super::ToolchainUpdateStatus::Ahead);
+
+        let missing = super::evaluate_toolchain_tool(
+            "calcit",
+            "calcit-lang/calcit",
+            None,
+            Ok(Some((
+                "0.80.7".to_string(),
+                Version::parse("0.80.7").unwrap(),
+            ))),
+        );
+        assert_eq!(missing.status, super::ToolchainUpdateStatus::NotInstalled);
+
+        let json_out = super::format_toolchain_checks_json(&[up_to_date.clone(), outdated.clone()]);
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["outdated"], true);
+        assert_eq!(parsed["tools"][0]["status"], "up-to-date");
+        assert_eq!(parsed["tools"][1]["status"], "outdated");
+
+        let edn_out = super::format_toolchain_checks_edn(&[up_to_date, outdated]);
+        assert!(cirru_edn::parse(&edn_out).is_ok());
     }
 }

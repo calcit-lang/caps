@@ -27,6 +27,8 @@ scripts/github_workspace_evidence.py --workspace workspace.cirru --output remote
 caps tree --workspace workspace.cirru --remote-evidence remote-evidence.cirru
 caps why calcit-lang/calcit.std
 caps status
+caps outdated --toolchain
+caps outdated --toolchain --format edn
 caps verify --toolchain
 caps verify --target wasm
 caps verify --world realtime
