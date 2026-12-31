@@ -2246,3 +2246,257 @@ fn upgrade_explicit_ref_rejects_unknown_package_invalid_ref_and_lock_combo() {
     assert!(!missing_ref.status.success());
     assert_files_unchanged(&before);
 }
+
+#[test]
+fn no_build_skips_build_sh_while_linking_modules_checking_lockfile_and_verifying_wasi_components() {
+    use sha2::{Digest as _, Sha256};
+
+    let dir = TestDir::new("no-build");
+    let remotes_dir = dir.path().join("remotes");
+    let work_dir = dir.path().join("work");
+    let modules_dir = dir.path().join("modules");
+    let project_dir = dir.path().join("project");
+    fs::create_dir_all(project_dir.join("components")).expect("create components dir");
+    fs::create_dir_all(project_dir.join("wit")).expect("create wit dir");
+
+    // Create a bare remote repo with a failing build.sh so any attempt to execute it fails.
+    let bare_path = remotes_dir.join("org").join("native-lib.git");
+    fs::create_dir_all(bare_path.parent().expect("bare parent")).expect("create bare parent");
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&bare_path)
+            .output()
+            .expect("git init --bare")
+            .status
+            .success()
+    );
+    let clone_path = work_dir.join("org-native-lib-work");
+    fs::create_dir_all(&clone_path).expect("create work dir");
+    assert!(
+        run_git(&clone_path, &["init", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&clone_path, &["config", "user.name", "Caps Tests"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(
+            &clone_path,
+            &["config", "user.email", "caps-tests@example.invalid"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_git(
+            &clone_path,
+            &[
+                "remote",
+                "add",
+                "origin",
+                bare_path.to_str().expect("UTF-8 bare path")
+            ]
+        )
+        .status
+        .success()
+    );
+    fs::write(
+        clone_path.join("deps.cirru"),
+        "{} (:version |0.1.0) (:dependencies $ {})\n",
+    )
+    .expect("write remote deps.cirru");
+    fs::write(clone_path.join("marker.txt"), "native-lib@0.1.0\n").expect("write marker");
+    fs::write(
+        clone_path.join("build.sh"),
+        "#!/bin/sh\necho 'build.sh must not run under --no-build' >&2\nexit 42\n",
+    )
+    .expect("write build.sh");
+    assert!(run_git(&clone_path, &["add", "."]).status.success());
+    assert!(
+        run_git(&clone_path, &["commit", "-m", "release 0.1.0"])
+            .status
+            .success()
+    );
+    assert!(run_git(&clone_path, &["tag", "0.1.0"]).status.success());
+    assert!(
+        run_git(&clone_path, &["push", "origin", "--all"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&clone_path, &["push", "origin", "--tags"])
+            .status
+            .success()
+    );
+
+    let valid_bytes = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x00, 0x00];
+    let valid_sha = hex::encode(Sha256::digest(valid_bytes));
+    let wasm_path = project_dir.join("components/sample.wasm");
+    fs::write(&wasm_path, valid_bytes).expect("write valid component");
+
+    let deps_path = project_dir.join("deps.cirru");
+    fs::write(
+        &deps_path,
+        format!(
+            r#"{{}} (:version |1.0.0)
+  :calcit-version |>=0.79.0
+  :dependencies $ {{}}
+    |org/native-lib |0.1.0
+  :wasi-components $ {{}}
+    |calcit:sample/run@0.1.0 $ {{}}
+      :wit |wit/
+      :component |components/sample.wasm
+      :sha256 |{valid_sha}
+      :capabilities $ #{{}} :pure
+"#
+        ),
+    )
+    .expect("write deps.cirru");
+
+    // Install with --ci --no-build: skips build.sh, links module, verifies wasi-components, writes lockfile.
+    let install = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--ci", "--no-build", "--calcit-version", "0.79.0"],
+    );
+    assert!(
+        install.status.success(),
+        "expected --ci --no-build install to succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&install.stderr)
+            .contains("skipping native build for org/native-lib@0.1.0"),
+        "expected skip notice in stderr, got:\n{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(project_dir.join(".calcit/modules/native-lib/marker.txt"))
+            .expect("read linked marker"),
+        "native-lib@0.1.0\n"
+    );
+    let lock_content =
+        fs::read_to_string(project_dir.join("caps.lock.cirru")).expect("read caps.lock.cirru");
+    assert!(
+        lock_content.contains("org/native-lib"),
+        "expected caps.lock.cirru to record org/native-lib, got:\n{lock_content}"
+    );
+
+    // --locked with --no-build checks the lockfile cleanly.
+    let locked_install = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &[
+            "--ci",
+            "--no-build",
+            "--locked",
+            "--calcit-version",
+            "0.79.0",
+        ],
+    );
+    assert!(
+        locked_install.status.success(),
+        "expected --no-build --locked install to succeed:\n{}",
+        String::from_utf8_lossy(&locked_install.stderr)
+    );
+
+    // status and verify with --no-build accept source-linked modules and still check wasi-components.
+    let status = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &[
+            "--no-build",
+            "--locked",
+            "--calcit-version",
+            "0.79.0",
+            "status",
+        ],
+    );
+    assert!(
+        status.status.success(),
+        "expected --no-build status to succeed:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let verify = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &[
+            "--no-build",
+            "--locked",
+            "--calcit-version",
+            "0.79.0",
+            "verify",
+        ],
+    );
+    assert!(
+        verify.status.success(),
+        "expected --no-build verify to succeed:\n{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    // CAPS_NO_BUILD=1 env var behaves identically to --no-build.
+    let remotes_url = format!("file://{}/", remotes_dir.display());
+    let env_install = Command::new(env!("CARGO_BIN_EXE_caps"))
+        .current_dir(&project_dir)
+        .env("CALCIT_MODULES_DIR", &modules_dir)
+        .env("CAPS_NO_BUILD", "1")
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", format!("url.{remotes_url}.insteadOf"))
+        .env("GIT_CONFIG_VALUE_0", "https://github.com/")
+        .env("GIT_CONFIG_KEY_1", format!("url.{remotes_url}.insteadOf"))
+        .env("GIT_CONFIG_VALUE_1", "git@github.com:")
+        .args(["--ci", "--locked", "--calcit-version", "0.79.0"])
+        .output()
+        .expect("run caps with CAPS_NO_BUILD=1");
+    assert!(
+        env_install.status.success(),
+        "expected CAPS_NO_BUILD=1 install to succeed:\n{}",
+        String::from_utf8_lossy(&env_install.stderr)
+    );
+
+    // Corrupted WASI component SHA-256 must still fail under --no-build.
+    fs::write(
+        &wasm_path,
+        [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0xde, 0xad],
+    )
+    .expect("tamper component");
+    let bad_sha = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--ci", "--no-build", "--calcit-version", "0.79.0"],
+    );
+    assert!(!bad_sha.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_sha.stderr).contains("SHA-256 mismatch"),
+        "expected SHA-256 mismatch under --no-build, got:\n{}",
+        String::from_utf8_lossy(&bad_sha.stderr)
+    );
+
+    // Restore valid WASI component; default install without --no-build must still run build.sh and fail.
+    fs::write(&wasm_path, valid_bytes).expect("restore valid component");
+    let default_install = run_caps_with_remotes(
+        &project_dir,
+        &modules_dir,
+        &remotes_dir,
+        &["--ci", "--calcit-version", "0.79.0"],
+    );
+    assert!(
+        !default_install.status.success(),
+        "expected default install without --no-build to execute build.sh and fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&default_install.stderr).contains("failed to build module"),
+        "expected build failure without --no-build, got:\n{}",
+        String::from_utf8_lossy(&default_install.stderr)
+    );
+}

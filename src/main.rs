@@ -802,6 +802,7 @@ fn download_deps(
     graph_options.refresh_lock = refresh_lock;
     let graph = resolve_graph(&deps, &graph_options)?;
     print_warnings(&graph);
+    verify_wasi_components(&deps, &graph, &graph_options.project_root)?;
     install_project_view(&graph, &graph_options)?;
     if write_lockfile && graph_options.local_overrides.is_empty() && !graph_options.locked {
         let lockfile = Lockfile::from_graph(&graph)?;
@@ -932,13 +933,26 @@ fn parse_local_overrides(
     Ok(overrides)
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| {
+        let trimmed = value.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn should_skip_native_build(options: &TopLevelCaps) -> bool {
+    options.no_build || env_flag_enabled("CAPS_NO_BUILD")
+}
+
 fn install_graph_options(
     deps: &PackageDeps,
     options: &TopLevelCaps,
 ) -> Result<GraphOptions, String> {
     // `--ci` selects shallow HTTPS Git transport. Native realization remains part of
-    // installation so the resulting project view is immediately runnable and verifiable.
-    graph_options(deps, options, true)
+    // installation unless `--no-build` or `CAPS_NO_BUILD=1` is requested.
+    graph_options(deps, options, !should_skip_native_build(options))
 }
 
 fn graph_options(
@@ -956,6 +970,7 @@ fn graph_options(
     } else {
         StrictMode::Off
     };
+    let no_build = should_skip_native_build(options);
     Ok(GraphOptions {
         project_root,
         modules_dir: global_modules_dir,
@@ -963,7 +978,8 @@ fn graph_options(
         strict_mode,
         locked: options.locked,
         refresh_lock: LockRefreshMode::Respect,
-        build_native,
+        build_native: build_native && !no_build,
+        no_build,
         local_overrides,
     })
 }
@@ -1262,6 +1278,9 @@ struct TopLevelCaps {
     /// CI mode loads shallow repo via HTTPS
     #[argh(switch)]
     ci: bool,
+    /// skip running dependency build.sh scripts (native dylib builds)
+    #[argh(switch)]
+    no_build: bool,
     /// debug mode, clone to test-modules/
     #[argh(switch)]
     local_debug: bool,
@@ -2643,6 +2662,7 @@ mod tests {
             subcommand: None,
             pull_branch: false,
             ci: true,
+            no_build: false,
             local_debug: false,
             strict: false,
             strict_exact: false,
@@ -2665,6 +2685,42 @@ mod tests {
             graph.build_native,
             "CI installs must realize native modules"
         );
+        assert!(!graph.no_build);
+    }
+
+    #[test]
+    fn no_build_flag_disables_native_realization_while_preserving_ci_transport() {
+        let options = TopLevelCaps {
+            verbose: false,
+            version: false,
+            calcit_version: Some("0.79.0".to_owned()),
+            subcommand: None,
+            pull_branch: false,
+            ci: true,
+            no_build: true,
+            local_debug: false,
+            strict: false,
+            strict_exact: false,
+            locked: false,
+            overrides: vec![],
+            input: "deps.cirru".to_owned(),
+        };
+        let deps = PackageDeps {
+            version: None,
+            calcit_version: Some("0.79.0".to_owned()),
+            dependencies: HashMap::new(),
+            dev_dependencies: HashMap::new(),
+            npm_dependencies: Default::default(),
+            wasi_components: Default::default(),
+        };
+
+        let graph = install_graph_options(&deps, &options).unwrap();
+        assert!(graph.ci, "CI transport should stay enabled");
+        assert!(
+            !graph.build_native,
+            "--no-build must skip native realization"
+        );
+        assert!(graph.no_build);
     }
 
     #[test]

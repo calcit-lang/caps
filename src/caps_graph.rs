@@ -142,6 +142,7 @@ pub struct GraphOptions {
     pub locked: bool,
     pub refresh_lock: LockRefreshMode,
     pub build_native: bool,
+    pub no_build: bool,
     pub local_overrides: BTreeMap<String, PathBuf>,
 }
 
@@ -518,6 +519,15 @@ pub fn resolve_graph(
     if options.build_native {
         for module in modules.values_mut() {
             module.link_target = prepare_native_realization(module, options)?;
+        }
+    } else if options.no_build {
+        for module in modules.values() {
+            if module.source.join("build.sh").exists() {
+                eprintln!(
+                    "skipping native build for {}@{} (--no-build)",
+                    module.repository, module.reference
+                );
+            }
         }
     }
 
@@ -1957,7 +1967,11 @@ pub fn check_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Resu
         }
         let actual = fs::canonicalize(&link)
             .map_err(|e| format!("failed to resolve {}: {e}", link.display()))?;
-        let expected_target = expected_link_target(module, &options.project_root)?;
+        let expected_target = if options.no_build {
+            module.source.clone()
+        } else {
+            expected_link_target(module, &options.project_root)?
+        };
         if !expected_target.exists() {
             println!(
         "{}",
@@ -2198,7 +2212,11 @@ pub fn verify_project_view(graph: &ResolvedGraph, options: &GraphOptions) -> Res
                 issues += 1;
             }
         }
-        let expected_target = expected_link_target(module, &options.project_root)?;
+        let expected_target = if options.no_build {
+            module.source.clone()
+        } else {
+            expected_link_target(module, &options.project_root)?
+        };
         let link = modules_path.join(module_folder(&module.repository)?);
         if fs::symlink_metadata(&link).is_err() {
             println!("{}", format!("- {} is not linked", module.repository).red());
@@ -3630,6 +3648,7 @@ mod tests {
             locked: false,
             refresh_lock: super::LockRefreshMode::Respect,
             build_native: false,
+            no_build: false,
             local_overrides: Default::default(),
         };
         let result =
@@ -3858,6 +3877,7 @@ mod tests {
             locked: false,
             refresh_lock: super::LockRefreshMode::Respect,
             build_native: false,
+            no_build: false,
             local_overrides: BTreeMap::from([("org/demo".to_owned(), candidate_path.clone())]),
         };
 
@@ -3899,6 +3919,7 @@ mod tests {
             locked: false,
             refresh_lock: super::LockRefreshMode::Respect,
             build_native: false,
+            no_build: false,
             local_overrides: BTreeMap::new(),
         };
         assert_eq!(
